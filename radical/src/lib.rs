@@ -138,9 +138,12 @@ pub struct MddConstraint {
     pub level_x_var: Vec<usize>,
     /// level_y_var[level] = 0-based SAT variable for Y at this MDD level
     pub level_y_var: Vec<usize>,
-    /// var_to_level[var_0based] = MDD level, or usize::MAX if not an MDD variable
+    /// var_to_level[var_0based] = MDD level, or usize::MAX if not an MDD variable.
+    /// A variable that occurs at more than one level maps to its earliest
+    /// level: an assignment must invalidate every frontier after it.
     pub var_to_level: Vec<usize>,
-    /// Whether this var is the X (true) or Y (false) variable at its level
+    /// Whether this var is the X (true) or Y (false) variable at the level
+    /// in `var_to_level` (X wins if it is both on that level)
     pub var_is_x: Vec<bool>,
     /// Cached frontier per level (level_frontier[l] = reachable nodes entering level l)
     /// level_frontier[0] = [root], updated incrementally.
@@ -895,9 +898,9 @@ pub struct Solver {
     /// removed. `extend_model` replays it in reverse after a SAT solve,
     /// so `value()` gives a model of the original formula.
     elim_stack: Vec<(usize, Vec<Vec<Lit>>)>,
-    /// Counts in-place rewrites of the clause database (`simplify`, SCC,
-    /// BVE). `restore_checkpoint` cannot undo them, so it refuses a
-    /// checkpoint taken before one.
+    /// Counts rewrites of the clause database (`simplify`, SCC, BVE,
+    /// `compact_arena`). `restore_checkpoint` cannot undo them, so it
+    /// refuses a checkpoint taken before one.
     rewrite_epoch: u64,
     /// When true, skip quad PB incremental updates during backtrack.
     /// Used when the caller will reset quad PB state externally.
@@ -1715,13 +1718,19 @@ impl Solver {
         let max_var = lx.iter().chain(ly.iter()).copied().max().unwrap_or(0);
         let mut var_to_level = vec![usize::MAX; max_var + 1];
         let mut var_is_x = vec![false; max_var + 1];
+        // Keep the earliest level of a variable that occurs more than once
+        // (in one list or in both).
         for (level, &v) in lx.iter().enumerate() {
-            var_to_level[v] = level;
-            var_is_x[v] = true;
+            if level < var_to_level[v] {
+                var_to_level[v] = level;
+                var_is_x[v] = true;
+            }
         }
         for (level, &v) in ly.iter().enumerate() {
-            var_to_level[v] = level;
-            var_is_x[v] = false;
+            if level < var_to_level[v] {
+                var_to_level[v] = level;
+                var_is_x[v] = false;
+            }
         }
 
         let num_nodes = nodes.len();
@@ -3496,13 +3505,13 @@ impl Solver {
     /// checkpoint are removed too: the constraints that forced them may be
     /// gone. Backtracks, then truncates and rebuilds watches.
     ///
-    /// Panics if `simplify`, SCC or BVE rewrote the clause database after
-    /// the checkpoint: those in-place rewrites can not be undone.
+    /// Panics if `simplify`, SCC, BVE or `compact_arena` rewrote the clause
+    /// database after the checkpoint: those rewrites can not be undone.
     pub fn restore_checkpoint(&mut self, cp: Checkpoint) {
         assert!(
             cp.rewrite_epoch == self.rewrite_epoch,
-            "restore_checkpoint: simplify, SCC or BVE ran after this checkpoint; \
-             their clause rewrites can not be undone"
+            "restore_checkpoint: simplify, SCC, BVE or compact_arena ran after this \
+             checkpoint; their clause rewrites can not be undone"
         );
         let Checkpoint {
             n_clauses,
@@ -5706,6 +5715,9 @@ impl Solver {
         if freed == 0 {
             return 0;
         }
+        // Clause indices and offsets move, so the sizes in a saved
+        // checkpoint no longer mark its boundary.
+        self.rewrite_epoch += 1;
         self.clause_meta = new_meta;
         self.clause_lits = new_lits;
 
@@ -8048,5 +8060,118 @@ mod tests {
         let cp = s.save_checkpoint();
         s.restore_checkpoint(cp);
         assert_eq!(s.solve(), Some(false));
+    }
+
+    // ---- PR #40 review round 4: regression tests ------------------------
+
+    // Round 4, finding 1: a variable at more than one MDD level maps to
+    // its earliest level.
+
+    #[test]
+    fn mdd_repeated_var_invalidates_from_earliest_level() {
+        let nodes = [[0; 4], [0, 2, 2, 0], [MDD_LEAF_T; 4]];
+        let mut s = Solver::new();
+        s.add_mdd_constraint(&nodes, 1, 2, &[1, 1], &[2, 2]);
+        assert_eq!(s.solve_with_assumptions(&[1, 2]), Some(false));
+        assert_eq!(s.solve_with_assumptions(&[-1, -2]), Some(false));
+        assert_eq!(s.solve(), Some(true));
+        assert_ne!(s.value(1), s.value(2), "the root needs x1 != x2");
+    }
+
+    #[test]
+    fn mdd_var_in_both_lists_invalidates_from_earliest_level() {
+        // Variable 1 is X at level 0 and Y at level 1.
+        let nodes = [[0; 4], [0, 2, 2, 0], [MDD_LEAF_T; 4]];
+        let mut s = Solver::new();
+        s.add_mdd_constraint(&nodes, 1, 2, &[1, 3], &[2, 1]);
+        assert_eq!(s.solve_with_assumptions(&[1, 2]), Some(false));
+        assert_eq!(s.solve_with_assumptions(&[3, 2, 1]), Some(false));
+        assert_eq!(s.solve(), Some(true));
+        assert_ne!(s.value(1), s.value(2));
+    }
+
+    #[test]
+    fn mdd_random_repeated_vars_models_are_valid() {
+        let mut st = 9001u64;
+        for round in 0..400 {
+            let depth = 1 + (lcg(&mut st) % 3) as usize;
+            let n = 2 + (lcg(&mut st) % 3) as usize;
+            let pick = |st: &mut u64| 1 + (lcg(st) % n as u64) as i32;
+            let xs: Vec<i32> = (0..depth).map(|_| pick(&mut st)).collect();
+            let ys: Vec<i32> = (0..depth).map(|_| pick(&mut st)).collect();
+            let mut nodes: Vec<[u32; 4]> = vec![[0; 4]];
+            for l in 0..depth {
+                let mut row = [0u32; 4];
+                for c in row.iter_mut() {
+                    if !lcg(&mut st).is_multiple_of(3) {
+                        *c = if l + 1 == depth { MDD_LEAF_T } else { (l + 2) as u32 };
+                    }
+                }
+                nodes.push(row);
+            }
+            let m = (lcg(&mut st) % 3) as usize;
+            let cls = if m == 0 { Vec::new() } else { random_cnf(&mut st, n, m) };
+            let mut s = Solver::new();
+            for c in &cls {
+                s.add_clause(c.iter().copied());
+            }
+            s.ensure_var(n);
+            s.add_mdd_constraint(&nodes, 1, depth, &xs, &ys);
+            for _q in 0..4 {
+                let k = (lcg(&mut st) % 3) as usize;
+                let assume: Vec<i32> = (0..k)
+                    .map(|_| {
+                        let v = pick(&mut st);
+                        if lcg(&mut st) & 1 == 1 { v } else { -v }
+                    })
+                    .collect();
+                let mut all = cls.clone();
+                for &a in &assume {
+                    all.push(vec![a]);
+                }
+                let expect = (0u32..(1 << n))
+                    .any(|b| clauses_hold(&all, b) && mdd_accepts(&nodes, 1, &xs, &ys, b));
+                let r = s.solve_with_assumptions(&assume);
+                assert_eq!(r, Some(expect), "round {round} {nodes:?} {xs:?} {ys:?} {cls:?} {assume:?}");
+                if expect {
+                    let b = model_bits(&s, n);
+                    assert!(
+                        clauses_hold(&all, b) && mdd_accepts(&nodes, 1, &xs, &ys, b),
+                        "round {round}: bad model"
+                    );
+                }
+            }
+        }
+    }
+
+    // Round 4, finding 2: compact_arena moves clause storage, so a
+    // checkpoint saved before it can not be restored.
+
+    #[test]
+    #[should_panic(expected = "compact_arena")]
+    fn restore_checkpoint_refuses_after_compaction() {
+        let mut s = Solver::new();
+        s.add_clause([1, 2]);
+        s.add_clause_deferred(&[1, 2, 3]);
+        s.clear_learnt();
+        let cp = s.save_checkpoint();
+        s.add_clause([-1, -2]);
+        assert!(s.compact_arena() > 0);
+        s.restore_checkpoint(cp);
+    }
+
+    #[test]
+    fn checkpoint_saved_after_compaction_restores() {
+        let mut s = Solver::new();
+        s.add_clause([1, 2]);
+        s.add_clause_deferred(&[1, 2, 3]);
+        s.clear_learnt();
+        assert!(s.compact_arena() > 0);
+        let cp = s.save_checkpoint();
+        s.add_clause([-1, -2]);
+        assert_eq!(s.compact_arena(), 0); // nothing freed: no rewrite
+        s.restore_checkpoint(cp);
+        assert_eq!(s.solve_with_assumptions(&[1, 2]), Some(true));
+        assert_eq!(s.solve_with_assumptions(&[-1, -2]), Some(false));
     }
 }
