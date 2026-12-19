@@ -1484,7 +1484,10 @@ impl SwapSolver {
     if rvix.unwrap() > vvix.unwrap() { return self.dx }
 
     // 2. let q = truth table for src
-    let q: Vec<bool> = self.src.tbl_nids(self.sx, None).iter().map(|nid| nid.to_bit()).collect();
+    //    If the replacement simplified to a constant (e.g. x^x), sx is I/O and
+    //    is not a scaffold node, so spell out its one-entry table directly.
+    let mut q: Vec<bool> = if self.sx.is_const() { vec![self.sx == nid::I] }
+      else { self.src.tbl_nids(self.sx, None).iter().map(|nid| nid.to_bit()).collect() };
     self.src.validate("replacement bdd");
 
     // 3. let p = (partial) truth table for dst at the row branching on rv.
@@ -1503,6 +1506,8 @@ impl SwapSolver {
     //    that, I expect this whole algorithm to break down anyway.
 
     if p.len() < q.len() { p = p.iter().cycle().take(q.len()).cloned().collect(); }
+    // a constant replacement has a 1-entry table; stretch it to match p.
+    if q.len() < p.len() { q = vec![q[0]; p.len()]; }
 
     // 4. let r = the partial truth table for result at row rv.
     let r:Vec<NID> = p.iter().zip(q.iter()).map(|(&pi,&qi)|
@@ -1515,14 +1520,35 @@ impl SwapSolver {
     self.dst.validate("after removing top rows");
 
     // 6. rebuild the rows above set d, and return new top node
-    let bv = self.dst.vids[vix]; // whatever the new branch var in that slot is
-    self.dx = self.dst.untbl(r, Some(bv));
+    if r.len() == 1 { self.dx = r[0]; } // constant replacement of the only row: nothing to rebuild
+    else {
+      let bv = self.dst.vids[vix]; // whatever the new branch var in that slot is
+      self.dx = self.dst.untbl(r, Some(bv)); }
+
     self.dst.validate("after substitution");
 
     // 7. return result
     // self.dst.add_eref_ix(self.dx, -1); (except it's already 0 because of the beheading)
     self.dx }} // sub, SwapSolver
 
+
+/// Rewrite the truth table of a function whose operands repeat some VIDs as
+/// the truth table of the same function over its distinct VIDs.
+///
+/// tbl is the table from fun_tbl: entry j is the function's value when
+/// operand i has the value of bit i of j (operand 0 is the least
+/// significant bit, and untbl treats it as the bottom row of the scaffold).
+/// arg_slot[i] is the row (in src, bottom to top) of the VID that operand
+/// i refers to, and nvars is the number of distinct VIDs.
+///
+/// Entry m of the result is the value of tbl at the index whose bit i
+/// is bit arg_slot[i] of m, so every operand reads the value of its own VID.
+fn dedup_fun_tbl(tbl:&[NID], arg_slot:&[usize], nvars:usize)->Vec<NID> {
+  assert_eq!(tbl.len(), 1 << arg_slot.len());
+  (0..(1usize << nvars)).map(|m| {
+    let mut j = 0usize;
+    for (i, &slot) in arg_slot.iter().enumerate() { j |= ((m >> slot) & 1) << i; }
+    tbl[j] }).collect() }
 
 fn fun_tbl(n:NID)->Vec<NID> {
   let f = n.to_fun().unwrap();
@@ -1548,11 +1574,24 @@ impl SubSolver for SwapSolver {
     let f = rpn.pop().unwrap(); // guaranteed by norm() to be a fun-nid
 
     // so now, src.vids is just the raw input variables (probably virtual ones).
+    // norm() removes inversions but does not deduplicate, so the same VID can
+    // appear more than once (e.g. ite(x, y, !y) normalizes to operands x, y, y).
+    // Each distinct VID gets one row in src; repeated operands are folded into
+    // the function's truth table instead (bex#30).
     self.src = VhlScaffold::new();
-    for nid in rpn.iter() { assert!(nid.is_vid()); self.src.push(nid.vid()); }
+    let mut arg_slot:Vec<usize> = Vec::with_capacity(rpn.len()); // operand -> src row
+    for nid in rpn.iter() {
+      assert!(nid.is_vid());
+      let vid = nid.vid();
+      let slot = match self.src.vix(vid) {
+        Some(ix) => ix,
+        None     => self.src.push(vid) };
+      arg_slot.push(slot); }
 
     // untbl the function to give us the full BDD of our substitution.
     let tbl = fun_tbl(f);
+    let tbl = if arg_slot.len() == self.src.num_vids() { tbl }
+              else { dedup_fun_tbl(&tbl, &arg_slot, self.src.num_vids()) };
     self.sx = self.src.untbl(tbl, None);
 
     // everything's ready now, so just do it!

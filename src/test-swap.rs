@@ -513,3 +513,187 @@ fn check_sub(vids:&str, dst_s:&str, v:char, src_s:&str, goal:&str) {
   assert!(xs.should_swap(v0, v1, &plan),
     "Both staying: should allow (vd==0 case triggers first)");
 }
+
+// -- bex#30: repeated VIDs in subst -------------------------------------------
+#[cfg(test)]
+mod test_bex30_repeated_vids {
+  use std::collections::HashSet;
+  use crate::{Base, ast::ASTBase, bdd::BddBase, nid::NID, vid::VID,
+              swap::SwapSolver, solve::{solve, SubSolver}, ops::{self, Ops}};
+
+  fn mask_set(v:HashSet<usize>)->Vec<usize> { let mut r:Vec<usize> = v.into_iter().collect(); r.sort(); r }
+
+  /// Solutions (as bit masks over x0..x_{nvars-1}) that the swap solver finds for an AST.
+  fn swap_sols(ast:&ASTBase, top:NID, nvars:usize)->Vec<usize> {
+    let mut ss = SwapSolver::new();
+    let r = solve(&mut ss, ast.raw_ast(), top).n;
+    mask_set(ss.get_all(r, nvars).iter().map(|s| s.as_usize()).collect()) }
+
+  /// Same, using the reference BDD solver.
+  fn bdd_sols(ast:&ASTBase, top:NID, nvars:usize)->Vec<usize> {
+    let mut b = BddBase::new();
+    let r = solve(&mut b, ast.raw_ast(), top).n;
+    mask_set(b.solution_set(r, nvars).iter().map(|s| s.as_usize()).collect()) }
+
+  /// Solve with the swap solver and compare against both the BDD solver and brute force.
+  fn check(ast:&ASTBase, top:NID, nvars:usize, f:impl Fn(&[bool])->bool) {
+    let want:Vec<usize> = (0..(1usize<<nvars)).filter(|&m| {
+      let bits:Vec<bool> = (0..nvars).map(|i| (m>>i)&1 == 1).collect();
+      f(&bits) }).collect();
+    assert_eq!(bdd_sols(ast, top, nvars), want, "reference BDD solver disagrees with brute force");
+    assert_eq!(swap_sols(ast, top, nvars), want, "swap solver disagrees with brute force"); }
+
+  fn vars(ast:&mut ASTBase, n:u32)->Vec<NID> { (0..n).map(|i| ast.var(VID::var(i))).collect() }
+
+  #[test] fn test_ite_then_else_negated() { // ite(x, y, !y) == (x == y)
+    let mut a = ASTBase::empty(); let v = vars(&mut a, 2);
+    let t = a.ite(v[0], v[1], !v[1]);
+    check(&a, t, 2, |b| b[0] == b[1]); }
+
+  #[test] fn test_ite_then_negated_else() { // ite(x, !y, y) == (x != y)
+    let mut a = ASTBase::empty(); let v = vars(&mut a, 2);
+    let t = a.ite(v[0], !v[1], v[1]);
+    check(&a, t, 2, |b| b[0] != b[1]); }
+
+  #[test] fn test_ite_negated_condition_repeated_branches() {
+    let mut a = ASTBase::empty(); let v = vars(&mut a, 2);
+    let t = a.ite(!v[1], v[0], !v[0]); // !y ? x : !x
+    check(&a, t, 2, |b| if !b[1] { b[0] } else { !b[0] }); }
+
+  #[test] fn test_ite_condition_repeated_in_branch_negated() {
+    let mut a = ASTBase::empty(); let v = vars(&mut a, 2);
+    let t = a.ite(v[0], v[1], !v[0]); // x ? y : !x
+    check(&a, t, 2, |b| b[0] || b[1]);          // simplifies to x | y
+    let t = a.ite(v[0], !v[0], v[1]); // x ? !x : y
+    check(&a, t, 2, |b| !b[0] && b[1]);         // simplifies to !x & y
+  }
+
+  #[test] fn test_repeated_virtual_vid() {
+    // w = x & z ; top = ite(w, y, !w). AST simplification rewrites this to w | y,
+    // so this checks agreement with the BDD solver on a shared virtual node.
+    let mut a = ASTBase::empty(); let v = vars(&mut a, 3);
+    let w = a.and(v[0], v[2]);
+    let t = a.ite(w, v[1], !w);
+    check(&a, t, 3, |b| (b[0] && b[2]) || b[1]); // simplifies to w | y
+  }
+
+  #[test] fn test_repeated_virtual_vid_both_negated_and_shared() {
+    // w = x | y; u = ite(w, z, !w); top = u & ite(y, !w, w). Check swap against the BDD solver.
+    let mut a = ASTBase::empty(); let v = vars(&mut a, 3);
+    let (x,y,z) = (v[0], v[1], v[2]);
+    let w = a.or(x, y);
+    let u = a.ite(w, z, !w);
+    let q = a.ite(y, !w, w);
+    let t = a.and(u, q);
+    assert_eq!(swap_sols(&a, t, 3), bdd_sols(&a, t, 3)); }
+
+  /// Substituting a repeated-VID definition that collapses to a constant, inside a
+  /// larger context: v1 = v0 & x2, v0 = x0 ^ !x0 (= 1) and v0 = x0 ^ x0 (= 0).
+  fn nested_const_sols(xor_rhs_negated:bool)->Vec<usize> {
+    let mut ss = SwapSolver::new();
+    let (v0, v1) = (VID::vir(0), VID::vir(1));
+    let ctx = ss.init(v1);
+    let ctx = ss.subst(ctx, v1, &Ops::RPN(vec![NID::from_vid(v0), xv(2), ops::AND.to_nid()]));
+    let rhs = if xor_rhs_negated { !xv(0) } else { xv(0) };
+    let r = ss.subst(ctx, v0, &Ops::RPN(vec![xv(0), rhs, ops::XOR.to_nid()]));
+    (0..8usize).filter(|&m| {
+      let bits:Vec<bool> = (0..3).map(|i| (m>>i)&1 == 1).collect();
+      eval_dst(&ss, r, &bits) }).collect() }
+
+  #[test] fn test_nested_constant_from_repeats() {
+    assert_eq!(nested_const_sols(true), set(3, |b| b[2]));   // v0 = 1, so v1 = x2
+    assert_eq!(nested_const_sols(false), set(3, |_| false)); // v0 = 0, so v1 = 0
+  }
+
+  #[test] fn test_three_vars_repeats() {
+    let mut a = ASTBase::empty(); let v = vars(&mut a, 3);
+    let (x,y,z) = (v[0], v[1], v[2]);
+    let p = a.ite(y, z, !z); let q = a.ite(z, !y, y);
+    let t = a.ite(x, p, q);
+    check(&a, t, 3, |b| if b[0] { b[1] == b[2] } else { b[2] != b[1] }); }
+
+  /// Evaluate a substitution result directly from the scaffold, so constants
+  /// and single variables (which get_all does not handle) work too.
+  fn eval_dst(ss:&SwapSolver, n:NID, bits:&[bool])->bool {
+    if n == crate::I { return true }
+    if n == crate::O { return false }
+    if n.is_vid() { return bits[n.vid().var_ix()] ^ n.is_inv() }
+    let vhl = ss.scaffold().get_vhl(n).expect("node not in scaffold");
+    let hi = eval_dst(ss, vhl.hi, bits);
+    let lo = eval_dst(ss, vhl.lo, bits);
+    if bits[vhl.v.var_ix()] { hi } else { lo } }
+
+  /// Call subst directly with hand-built RPN, bypassing AST simplification,
+  /// so every repeat pattern (including identical operands) is exercised.
+  /// Returns the satisfying assignments as bit masks.
+  fn direct(rpn:Vec<NID>, nvars:usize)->Vec<usize> {
+    let mut ss = SwapSolver::new();
+    let rv = VID::vir(0);
+    let ctx = ss.init(rv);
+    let r = ss.subst(ctx, rv, &Ops::RPN(rpn));
+    (0..(1usize<<nvars)).filter(|&m| {
+      let bits:Vec<bool> = (0..nvars).map(|i| (m>>i)&1 == 1).collect();
+      eval_dst(&ss, r, &bits) }).collect() }
+  fn xv(i:u32)->NID { NID::from_vid(VID::var(i)) }
+  fn set(nvars:usize, f:impl Fn(&[bool])->bool)->Vec<usize> {
+    (0..(1usize<<nvars)).filter(|&m| {
+      let bits:Vec<bool> = (0..nvars).map(|i| (m>>i)&1 == 1).collect();
+      f(&bits) }).collect() }
+
+  #[test] fn test_direct_identical_operands() {
+    assert_eq!(direct(vec![xv(0), xv(0), ops::AND.to_nid()], 1), set(1, |b| b[0]));
+    assert_eq!(direct(vec![xv(0), xv(0), ops::VEL.to_nid()], 1), set(1, |b| b[0]));
+    assert_eq!(direct(vec![xv(0), xv(0), ops::XOR.to_nid()], 1), set(1, |_| false));
+    assert_eq!(direct(vec![xv(0), xv(0), ops::EQL.to_nid()], 1), set(1, |_| true));
+    assert_eq!(direct(vec![xv(0), !xv(0), ops::AND.to_nid()], 1), set(1, |_| false));
+    assert_eq!(direct(vec![xv(0), !xv(0), ops::VEL.to_nid()], 1), set(1, |_| true));
+    assert_eq!(direct(vec![!xv(0), !xv(0), ops::AND.to_nid()], 1), set(1, |b| !b[0]));
+    assert_eq!(direct(vec![!xv(0), xv(0), ops::XOR.to_nid()], 1), set(1, |_| true)); }
+
+  #[test] fn test_direct_ite_repeats() {
+    let ite = ops::ITE.to_nid();
+    // ite(x, x, x) == x
+    assert_eq!(direct(vec![xv(0), xv(0), xv(0), ite], 1), set(1, |b| b[0]));
+    // ite(x, y, x) == x & y
+    assert_eq!(direct(vec![xv(0), xv(1), xv(0), ite], 2), set(2, |b| b[0] && b[1]));
+    // ite(x, y, y) == y
+    assert_eq!(direct(vec![xv(0), xv(1), xv(1), ite], 2), set(2, |b| b[1]));
+    // ite(x, y, !y) == (x == y)
+    assert_eq!(direct(vec![xv(0), xv(1), !xv(1), ite], 2), set(2, |b| b[0] == b[1]));
+    // the first occurrence decides the row; later repeats (negated or not) map back to it.
+    // ite(y, x, !y) == y ? x : !y
+    assert_eq!(direct(vec![xv(1), xv(0), !xv(1), ite], 2), set(2, |b| if b[1] { b[0] } else { !b[1] }));
+    // ite(!y, x, y) == !y ? x : y
+    assert_eq!(direct(vec![!xv(1), xv(0), xv(1), ite], 2), set(2, |b| if !b[1] { b[0] } else { b[1] }));
+    // ite(!x, !x, x) == !x ? !x : x == true
+    assert_eq!(direct(vec![!xv(0), !xv(0), xv(0), ite], 1), set(1, |_| true)); }
+
+  #[test] fn test_direct_maj_repeats() {
+    let maj = ops::MAJ.to_nid();
+    assert_eq!(direct(vec![xv(0), xv(0), xv(1), maj], 2), set(2, |b| b[0]));
+    assert_eq!(direct(vec![xv(0), xv(1), xv(0), maj], 2), set(2, |b| b[0]));
+    assert_eq!(direct(vec![xv(0), xv(1), xv(1), maj], 2), set(2, |b| b[1]));
+    assert_eq!(direct(vec![xv(0), !xv(0), xv(1), maj], 2), set(2, |b| b[1]));
+    assert_eq!(direct(vec![xv(0), xv(0), xv(0), maj], 1), set(1, |b| b[0]));
+    assert_eq!(direct(vec![xv(0), !xv(0), !xv(0), maj], 1), set(1, |b| !b[0]));
+    // maj(!y, x, y) == x  (the two y operands cancel)
+    assert_eq!(direct(vec![!xv(1), xv(0), xv(1), maj], 2), set(2, |b| b[0])); }
+
+  #[test] fn test_direct_no_repeats_unchanged() {
+    assert_eq!(direct(vec![xv(0), xv(1), ops::AND.to_nid()], 2), set(2, |b| b[0] && b[1]));
+    assert_eq!(direct(vec![xv(1), xv(0), NID::fun(2, ops::sig::LT).to_nid()], 2), set(2, |b| !b[1] && b[0]));
+    assert_eq!(direct(vec![xv(2), xv(0), xv(1), ops::ITE.to_nid()], 3),
+      set(3, |b| if b[2] { b[0] } else { b[1] }));
+    assert_eq!(direct(vec![xv(0), xv(1), !xv(2), ops::ITE.to_nid()], 3),
+      set(3, |b| if b[0] { b[1] } else { !b[2] })); }
+
+  #[test] fn test_dedup_fun_tbl_identity_mapping() {
+    use super::dedup_fun_tbl;
+    let t = super::fun_tbl(ops::ITE.to_nid());
+    assert_eq!(dedup_fun_tbl(&t, &[0,1,2], 3), t);
+    // reversed rows: entry m reads bits (slot) -> reversed index
+    let rev = dedup_fun_tbl(&t, &[2,1,0], 3);
+    for m in 0..8usize {
+      let j = ((m>>2)&1) | (((m>>1)&1)<<1) | ((m&1)<<2);
+      assert_eq!(rev[m], t[j]); } }
+}
