@@ -2638,9 +2638,18 @@ impl Solver {
 
     /// Write all clauses in DIMACS CNF format to the given writer.
     /// Note: PB and quad-PB constraints are not included (DIMACS only supports CNF).
+    ///
+    /// If the solver is permanently inconsistent (`ok == false`), an empty
+    /// clause is written as well. The contradiction can live only in `ok`
+    /// (a rejected contradictory unit or empty clause is never stored),
+    /// so without it the export could be satisfiable.
     pub fn dump_dimacs(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
-        let num_clauses = self.clause_meta.iter().filter(|m| !m.deleted).count();
+        let num_stored = self.clause_meta.iter().filter(|m| !m.deleted).count();
+        let num_clauses = num_stored + usize::from(!self.ok);
         writeln!(w, "p cnf {} {}", self.num_vars, num_clauses)?;
+        if !self.ok {
+            writeln!(w, "0")?;
+        }
         for m in &self.clause_meta {
             if m.deleted {
                 continue;
@@ -8474,6 +8483,81 @@ mod tests {
                         Some(expect),
                         "round {round}: {la:?}*{lb:?} {co:?}={target} {cls:?} assume {assume:?}"
                     );
+                }
+            }
+        }
+    }
+
+    // ---- PR #40 review round 6: regression tests ------------------------
+
+    fn dimacs_round_trip(s: &Solver) -> (String, Solver) {
+        let mut out: Vec<u8> = Vec::new();
+        s.dump_dimacs(&mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        let parsed = parse_dimacs(&text);
+        (text, parsed)
+    }
+
+    #[test]
+    fn dimacs_export_keeps_contradictory_units() {
+        let mut s = Solver::new();
+        s.add_clause([1]);
+        s.add_clause([-1]);
+        assert_eq!(s.solve(), Some(false));
+        let (text, mut p) = dimacs_round_trip(&s);
+        assert!(text.starts_with("p cnf 1 2\n"), "{text}");
+        assert_eq!(p.solve(), Some(false), "{text}");
+    }
+
+    #[test]
+    fn dimacs_export_keeps_empty_clause() {
+        let mut s = Solver::new();
+        s.add_clause(std::iter::empty::<i32>());
+        let (text, mut p) = dimacs_round_trip(&s);
+        assert_eq!(p.solve(), Some(false), "{text}");
+    }
+
+    #[test]
+    fn dimacs_export_keeps_contradiction_from_unit_batch() {
+        let mut s = Solver::new();
+        s.add_clause([1, 2]);
+        s.add_unit_clauses_batch(&[1, -1]);
+        assert!(!s.is_ok());
+        let (text, mut p) = dimacs_round_trip(&s);
+        assert_eq!(p.solve(), Some(false), "{text}");
+    }
+
+    #[test]
+    fn dimacs_round_trip_keeps_satisfiability() {
+        // Random CNF, exported fresh, after solve() and after simplify();
+        // the parsed export must have the same answer. A SAT solver gets
+        // no empty clause.
+        let mut st = 6061u64;
+        for round in 0..300 {
+            let n = 5;
+            let m = 3 + (lcg(&mut st) % 14) as usize;
+            let mut cls = random_cnf(&mut st, n, m);
+            if lcg(&mut st).is_multiple_of(3) {
+                let v = 1 + (lcg(&mut st) % n as u64) as i32;
+                cls.push(vec![v]);
+                cls.push(vec![if lcg(&mut st) & 1 == 1 { v } else { -v }]);
+            }
+            let expect = brute_sat(n, &cls);
+            let mut s = Solver::new();
+            for c in &cls {
+                s.add_clause(c.iter().copied());
+            }
+            for stage in 0..3 {
+                if stage == 1 {
+                    assert_eq!(s.solve(), Some(expect), "round {round}");
+                }
+                if stage == 2 {
+                    s.simplify();
+                }
+                let (text, mut p) = dimacs_round_trip(&s);
+                assert_eq!(p.solve(), Some(expect), "round {round} stage {stage}: {cls:?}\n{text}");
+                if expect {
+                    assert!(!text.lines().any(|l| l.trim() == "0"), "round {round}: empty clause in SAT export");
                 }
             }
         }
