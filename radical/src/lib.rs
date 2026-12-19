@@ -1745,6 +1745,15 @@ impl Solver {
             scratch_seen_list: Vec::with_capacity(64),
             scratch_next: Vec::with_capacity(64),
         });
+        // Check the new constraint against the assignments that exist now.
+        // They were propagated before the MDD existed, so no pending
+        // assignment would trigger `propagate_mdd` for them. This also
+        // catches a dead root. Like the other permanent adds, this treats
+        // the current assignment as level-0 facts; above level 0 (assumption
+        // frames) the check waits for the next MDD variable assignment.
+        if self.decision_level() == 0 && self.propagate_mdd().is_some() {
+            self.ok = false;
+        }
         // Diagnostic (enable with MDD_DEBUG=1)
         if std::env::var("MDD_DEBUG").ok().as_deref() == Some("1") {
             let mdd = self.mdd.as_ref().unwrap();
@@ -1866,6 +1875,12 @@ impl Solver {
                             push_dedup!(c);
                         }
                     }
+                }
+                // No node takes this branch: the path is dead. The other
+                // cases find this through their `*_ok` flags; without this
+                // check a dead branch at the last level was never seen.
+                if next.is_empty() {
+                    conflict = true;
                 }
             } else if x_asgn != LBool::Undef {
                 let b0 = (x_asgn == LBool::True) as usize;
@@ -3564,9 +3579,18 @@ impl Solver {
             }
         }
 
-        // Reset spectral constraint to boundary-only state
+        // Reset the spectral constraint to its boundary-only state, then
+        // replay the level-0 assignments that stay. `propagate` adds a
+        // trail entry to the spectral state when it processes it, so only
+        // entries before `prop_head` are replayed; the rest come later.
         if let Some(ref mut spec) = self.spectral {
             spec.reset();
+            for entry in &self.trail[..self.prop_head] {
+                let v = var_of(entry.lit);
+                if v < spec.num_seq_vars && !spec.assigned[v] {
+                    spec.assign(v, if entry.lit > 0 { 1 } else { -1 });
+                }
+            }
         }
 
         self.conflicts = 0;
@@ -4091,8 +4115,15 @@ impl Solver {
             if self.mdd.is_some() {
                 let v = var_of(lit);
                 let is_mdd_var = {
-                    let mdd = self.mdd.as_ref().unwrap();
-                    v < mdd.var_to_level.len() && mdd.var_to_level[v] != usize::MAX
+                    let mdd = self.mdd.as_mut().unwrap();
+                    let is_var = v < mdd.var_to_level.len() && mdd.var_to_level[v] != usize::MAX;
+                    // The frontiers after this variable's MDD level were
+                    // computed with it unassigned, so they are stale. Variables
+                    // can be assigned out of MDD-level order.
+                    if is_var && mdd.var_to_level[v] < mdd.dirty_level {
+                        mdd.dirty_level = mdd.var_to_level[v];
+                    }
+                    is_var
                 };
                 if is_mdd_var {
                     if let Some(conflict) = self.propagate_mdd() {
@@ -4985,12 +5016,21 @@ impl Solver {
                     self.analyze_reason_buf = buf;
                 }
                 Reason::Mdd => {
-                    // MDD reason: all assigned boundary variables
+                    // MDD reason: the assigned boundary variables. For a
+                    // propagation (p != 0) only those assigned before the
+                    // propagated variable, as for XOR: `propagate_mdd` saw
+                    // only those, and the propagated variable is not its own
+                    // reason.
                     let mut buf = std::mem::take(&mut self.analyze_reason_buf);
                     buf.clear();
+                    let pv = if p != 0 { var_of(p) } else { usize::MAX };
+                    let pv_pos = if pv < self.num_vars { self.trail_pos[pv] } else { usize::MAX };
                     if let Some(ref mdd) = self.mdd {
                         for level in 0..mdd.depth {
                             for &v in &[mdd.level_x_var[level], mdd.level_y_var[level]] {
+                                if v == pv || (p != 0 && self.trail_pos[v] >= pv_pos) {
+                                    continue;
+                                }
                                 if self.assigns[v] != LBool::Undef {
                                     let lit_v = (v + 1) as Lit;
                                     buf.push(if self.assigns[v] == LBool::True {
@@ -5002,28 +5042,10 @@ impl Solver {
                             }
                         }
                     }
-                    if p != 0 {
-                        buf.push(p);
-                    }
+                    // `buf` holds false literals, like the other arms: the
+                    // learnt clause takes them as they are (not negated).
                     for idx in 0..buf.len() {
-                        let lit = buf[idx];
-                        if lit == p {
-                            continue;
-                        }
-                        let v = var_of(lit);
-                        if self.analyze_seen[v] {
-                            continue;
-                        }
-                        self.analyze_seen[v] = true;
-                        self.bump_activity(v);
-                        if self.level[v] == self.decision_level() {
-                            counter += 1;
-                        } else if self.level[v] > 0 {
-                            learnt.push(negate(lit));
-                            if self.level[v] > bt_level {
-                                bt_level = self.level[v];
-                            }
-                        }
+                        process_reason_lit!(self, buf[idx], p, counter, learnt, bt_level);
                     }
                     self.analyze_reason_buf = buf;
                 }
@@ -5243,10 +5265,16 @@ impl Solver {
                     }
                 }
                 Reason::Mdd => {
+                    // Same reason set as in `analyze`: MDD variables assigned
+                    // before `cur`.
+                    let cur_pos = self.trail_pos[cur];
                     if let Some(ref mdd) = self.mdd {
                         for level in 0..mdd.depth {
                             for &v in &[mdd.level_x_var[level], mdd.level_y_var[level]] {
                                 if self.assigns[v] == LBool::Undef {
+                                    continue;
+                                }
+                                if self.trail_pos[v] >= cur_pos && v != cur {
                                     continue;
                                 }
                                 if v == cur || self.minimize_visited[v] {
@@ -7597,11 +7625,12 @@ mod tests {
 
     // ---- PR #40 review round 2: regression tests ------------------------
 
-    /// Random CNF: `m` clauses of 2 or 3 distinct variables over `n`.
+    /// Random CNF: `m` clauses of 2 or 3 distinct variables over `n`
+    /// (at most `n` per clause).
     fn random_cnf(st: &mut u64, n: usize, m: usize) -> Vec<Vec<i32>> {
         let mut cls: Vec<Vec<i32>> = Vec::new();
         for _ in 0..m {
-            let k = 2 + (lcg(st) % 2) as usize;
+            let k = (2 + (lcg(st) % 2) as usize).min(n);
             let mut c: Vec<i32> = Vec::new();
             while c.len() < k {
                 let v = 1 + (lcg(st) % n as u64) as i32;
@@ -7852,5 +7881,172 @@ mod tests {
         assert_eq!(s.solve_with_assumptions(&[-1, 5]), Some(false));
         assert_eq!(s.propagate_only(&[-1, 6]), Some(false));
         assert_eq!(s.solve_with_assumptions(&[5, 6]), Some(true));
+    }
+
+    // ---- PR #40 review round 3: regression tests ------------------------
+
+    const MDD_LEAF_T: u32 = u32::MAX;
+
+    /// Does the assignment `bits` (bit v-1 = variable v) follow an MDD path?
+    fn mdd_accepts(nodes: &[[u32; 4]], root: u32, xs: &[i32], ys: &[i32], bits: u32) -> bool {
+        let mut nid = root;
+        for l in 0..xs.len() {
+            if nid == 0 {
+                return false;
+            }
+            if nid == MDD_LEAF_T {
+                return true;
+            }
+            let x = (bits >> (xs[l] - 1)) & 1;
+            let y = (bits >> (ys[l] - 1)) & 1;
+            nid = nodes[nid as usize][(x | (y << 1)) as usize];
+        }
+        nid != 0
+    }
+
+    fn clauses_hold(clauses: &[Vec<i32>], bits: u32) -> bool {
+        clauses.iter().all(|c| {
+            c.iter().any(|&l| ((bits >> (l.unsigned_abs() - 1)) & 1 == 1) == (l > 0))
+        })
+    }
+
+    fn model_bits(s: &Solver, n: usize) -> u32 {
+        (1..=n).fold(0u32, |b, v| if s.value(v as i32) == Some(true) { b | 1 << (v - 1) } else { b })
+    }
+
+    // Round 3, finding 1: assigning an MDD variable out of level order
+    // must invalidate the frontiers after its level.
+
+    #[test]
+    fn mdd_out_of_order_assignment_is_checked() {
+        let nodes = [[0; 4], [0, 2, 2, 0], [MDD_LEAF_T; 4]];
+        let mut s = Solver::new();
+        s.add_mdd_constraint(&nodes, 1, 2, &[3, 1], &[4, 2]);
+        assert_eq!(s.solve(), Some(true));
+        assert_ne!(s.value(3), s.value(4), "the root needs x3 != x4");
+        assert!(mdd_accepts(&nodes, 1, &[3, 1], &[4, 2], model_bits(&s, 4)));
+    }
+
+    #[test]
+    fn mdd_random_models_are_valid() {
+        let mut st = 4242u64;
+        for round in 0..400 {
+            let depth = 1 + (lcg(&mut st) % 3) as usize;
+            let n = 2 * depth;
+            // Random order of variables over the MDD levels.
+            let mut vars: Vec<i32> = (1..=n as i32).collect();
+            for i in (1..vars.len()).rev() {
+                let j = (lcg(&mut st) % (i as u64 + 1)) as usize;
+                vars.swap(i, j);
+            }
+            let xs: Vec<i32> = vars[..depth].to_vec();
+            let ys: Vec<i32> = vars[depth..].to_vec();
+            // Layered random MDD: nodes 1..=depth, node l+1 at level l.
+            let mut nodes: Vec<[u32; 4]> = vec![[0; 4]];
+            for l in 0..depth {
+                let mut row = [0u32; 4];
+                for c in row.iter_mut() {
+                    if !lcg(&mut st).is_multiple_of(3) {
+                        *c = if l + 1 == depth { MDD_LEAF_T } else { (l + 2) as u32 };
+                    }
+                }
+                nodes.push(row);
+            }
+            let m = (lcg(&mut st) % 4) as usize;
+            let cls = if m == 0 { Vec::new() } else { random_cnf(&mut st, n, m) };
+            let expect = (0u32..(1 << n))
+                .any(|b| clauses_hold(&cls, b) && mdd_accepts(&nodes, 1, &xs, &ys, b));
+            for units_first in [false, true] {
+                let mut s = Solver::new();
+                for c in &cls {
+                    s.add_clause(c.iter().copied());
+                }
+                s.ensure_var(n);
+                if units_first {
+                    // Fix one variable before the MDD is installed.
+                    let v = 1 + (lcg(&mut st) % n as u64) as i32;
+                    let lit = if lcg(&mut st) & 1 == 1 { v } else { -v };
+                    s.add_clause([lit]);
+                    let _ = s.solve();
+                    let mut cls2 = cls.clone();
+                    cls2.push(vec![lit]);
+                    let expect2 = (0u32..(1 << n))
+                        .any(|b| clauses_hold(&cls2, b) && mdd_accepts(&nodes, 1, &xs, &ys, b));
+                    s.add_mdd_constraint(&nodes, 1, depth, &xs, &ys);
+                    assert_eq!(s.solve(), Some(expect2), "round {round} units {nodes:?} {xs:?} {ys:?} {cls2:?}");
+                    if expect2 {
+                        let b = model_bits(&s, n);
+                        assert!(clauses_hold(&cls2, b) && mdd_accepts(&nodes, 1, &xs, &ys, b), "round {round}");
+                    }
+                } else {
+                    s.add_mdd_constraint(&nodes, 1, depth, &xs, &ys);
+                    assert_eq!(s.solve(), Some(expect), "round {round} {nodes:?} {xs:?} {ys:?} {cls:?}");
+                    if expect {
+                        let b = model_bits(&s, n);
+                        assert!(clauses_hold(&cls, b) && mdd_accepts(&nodes, 1, &xs, &ys, b), "round {round}");
+                    }
+                }
+            }
+        }
+    }
+
+    // Round 3, finding 2: a new MDD is checked against assignments that
+    // already exist.
+
+    #[test]
+    fn mdd_added_after_units_is_checked() {
+        let mut s = Solver::new();
+        s.add_clause([1]);
+        s.add_clause([2]);
+        assert_eq!(s.solve(), Some(true)); // units are propagated
+        s.add_mdd_constraint(&[[0; 4], [MDD_LEAF_T, 0, 0, 0]], 1, 1, &[1], &[2]);
+        assert_eq!(s.solve(), Some(false));
+    }
+
+    #[test]
+    fn mdd_added_after_unit_forces_partner() {
+        let mut s = Solver::new();
+        s.add_clause([1]);
+        assert_eq!(s.solve(), Some(true));
+        // Only x=1, y=0 is accepted.
+        s.add_mdd_constraint(&[[0; 4], [0, MDD_LEAF_T, 0, 0]], 1, 1, &[1], &[2]);
+        assert_eq!(s.solve_with_assumptions(&[2]), Some(false));
+        assert_eq!(s.solve(), Some(true));
+        assert_eq!(s.value(2), Some(false));
+    }
+
+    #[test]
+    fn mdd_with_dead_root_and_depth_zero_is_unsat() {
+        let mut s = Solver::new();
+        s.add_clause([1, 2]);
+        s.add_mdd_constraint(&[[0; 4]], 0, 0, &[], &[]);
+        assert_eq!(s.solve(), Some(false));
+    }
+
+    // Round 3, finding 3: restore_checkpoint keeps the spectral state of
+    // the level-0 assignments that stay.
+
+    #[test]
+    fn restore_checkpoint_keeps_spectral_state_of_root_trail() {
+        let make = || {
+            let mut s = Solver::new();
+            s.spectral = Some(SpectralConstraint::new(3, 0, &[0; 3], 1.0, 2));
+            s.add_clause([3, -3]);
+            s.add_clause([1]);
+            s
+        };
+        let mut plain = make();
+        assert_eq!(plain.solve(), Some(false));
+
+        let mut s = make();
+        assert!(s.propagate_only(&[]).is_some()); // consume the unit
+        let cp = s.save_checkpoint();
+        s.restore_checkpoint(cp);
+        assert_eq!(s.solve(), Some(false));
+
+        let mut s = make();
+        let cp = s.save_checkpoint();
+        s.restore_checkpoint(cp);
+        assert_eq!(s.solve(), Some(false));
     }
 }
