@@ -276,10 +276,9 @@ impl SatEncoder {
     let out = if let Some(f) = raw.to_fun() {
       self.encode_standalone_fun(f)?
     } else {
-      if raw.is_ixn() || (!raw.vid().is_var() && !raw.vid().is_vir()) {
-        return Err(SatError::InvalidNid(root));
-      }
-      let (vid, hi, lo) = base.get_vhl(raw);
+      // try_get_vhl checks the tag and that the node index is stored,
+      // so stale or malformed NIDs give an error, never a panic.
+      let (vid, hi, lo) = base.try_get_vhl(raw).ok_or(SatError::InvalidNid(root))?;
       let v_lit = self.var_for_vid(vid)?;
       let hi_lit = self.encode_bdd(base, hi)?;
       let lo_lit = self.encode_bdd(base, lo)?;
@@ -681,5 +680,48 @@ mod tests {
     let bdd = BddBase::new();
     let bad = NID::ixn(42);
     assert_eq!(solve_bdd(&bdd, bad), Err(SatError::InvalidNid(bad)));
+  }
+
+
+  #[test]
+  fn bdd_nid_index_out_of_range_returns_error() {
+    // Empty base: any stored-node index is out of range.
+    let bdd = BddBase::new();
+    for bad in [NID::from_vid_idx(VID::var(0), 9999), !NID::from_vid_idx(VID::vir(3), 9999)] {
+      assert_eq!(solve_bdd(&bdd, bad), Err(SatError::InvalidNid(bad)));
+      assert_eq!(all_solutions_bdd(&bdd, bad, 4), Err(SatError::InvalidNid(bad)));
+    }
+    // Non-empty base: an index one past the end is out of range.
+    let mut bdd = BddBase::new();
+    let n = bdd.and(NID::var(0), NID::var(1));
+    let bad = NID::from_vid_idx(VID::var(0), bdd.len());
+    assert_eq!(solve_bdd(&bdd, bad), Err(SatError::InvalidNid(bad)));
+    // A bad child reached through a valid node is checked the same way.
+    let mut enc = SatEncoder::new();
+    assert!(enc.encode_bdd(&bdd, n).is_ok());
+    assert_eq!(enc.encode_bdd(&bdd, bad), Err(SatError::InvalidNid(bad)));
+  }
+
+  #[test]
+  fn assert_after_solve_is_not_checked_against_model() {
+    // x0 | x1, solve, then assert the opposite of the model's x0.
+    let mut ast = RawASTBase::empty();
+    let x0 = NID::var(0);
+    let x1 = NID::var(1);
+    let c = ast.nid(ops::vel(x0, x1));
+    let mut enc = SatEncoder::new();
+    enc.assert_ast(&ast, c).unwrap();
+    let v0 = match enc.solve() { SatResult::Sat(sol) => sol.get(VID::var(0)).unwrap(), r => panic!("{r:?}") };
+    let opp = if v0 { !x0 } else { x0 };
+    let mut bdd = BddBase::new();
+    let opp_bdd = bdd.and(opp, I);
+    enc.assert_bdd(&bdd, opp_bdd).unwrap();
+    match enc.solve() {
+      SatResult::Sat(sol) => {
+        assert_eq!(sol.get(VID::var(0)), Some(!v0));
+        if v0 { assert_eq!(sol.get(VID::var(1)), Some(true)); }
+      }
+      r => panic!("expected SAT, got {r:?}"),
+    }
   }
 }

@@ -20,6 +20,16 @@ fn var_of(lit: Lit) -> usize {
     (lit.unsigned_abs() - 1) as usize
 }
 
+/// Total of the coefficients of a quadratic PB constraint.
+/// The incremental sums are `i32`, so the total must fit in `i32`.
+/// A larger total is refused with a clear panic, never wrapped.
+fn quad_pb_coeff_total(coeffs: &[u32]) -> i32 {
+    coeffs
+        .iter()
+        .try_fold(0i32, |acc, &c| i32::try_from(c).ok().and_then(|c| acc.checked_add(c)))
+        .expect("quadratic PB coefficient total does not fit in i32")
+}
+
 /// Convert a literal to its index in the watch/polarity arrays.
 /// Positive literal `v` → index `2*(v-1)`, negative `¬v` → index `2*(v-1)+1`.
 fn lit_index(lit: Lit) -> usize {
@@ -44,7 +54,7 @@ enum LBool {
 #[derive(Clone, Copy, Debug)]
 struct ClauseMeta {
     start: u32, // index into clause_lits
-    len: u16,
+    len: u32,
     learnt: bool,
     lbd: u8,
     deleted: bool,
@@ -193,9 +203,7 @@ static QPB_STATE_TABLE: [u8; 36] = [
 struct QuadPbTerm {
     lit_a: Lit,
     lit_b: Lit,
-    coeff: u16,
-    var_a: u16,    // cached var_of(lit_a) as u16
-    var_b: u16,    // cached var_of(lit_b) as u16
+    coeff: u32,
     state: u8,     // 0=DEAD, 1=MAYBE, 2=TRUE
     tv_offset: u8, // precomputed: (if lit_a < 0 { 2 } else { 0 }) + (if lit_b < 0 { 1 } else { 0 })
 }
@@ -203,11 +211,11 @@ struct QuadPbTerm {
 impl QuadPbTerm {
     #[inline(always)]
     fn var_a(&self) -> usize {
-        self.var_a as usize
+        var_of(self.lit_a)
     }
     #[inline(always)]
     fn var_b(&self) -> usize {
-        self.var_b as usize
+        var_of(self.lit_b)
     }
     #[inline(always)]
     fn true_val_a(&self) -> LBool {
@@ -782,7 +790,7 @@ pub struct Solver {
     // Quadratic PB constraints
     quad_pb_constraints: Vec<QuadPbConstraint>,
     quad_pb_var_watches: Vec<Vec<u32>>, // quad_pb_var_watches[var] = list of constraint indices
-    quad_pb_var_terms: Vec<Vec<(u32, u16, bool)>>, // (constraint_idx, term_idx, is_var_a)
+    quad_pb_var_terms: Vec<Vec<(u32, u32, bool)>>, // (constraint_idx, term_idx, is_var_a)
     // Reusable scratch buffer for quad PB explanation building (on-demand during analysis)
     quad_pb_seen_buf: Vec<bool>,
 
@@ -858,6 +866,16 @@ pub struct Solver {
 
     // State
     pub ok: bool, // false if top-level conflict detected
+    /// True while the solver holds the model of the last SAT `solve()`.
+    /// That model sits above decision level 0, so its decisions are not
+    /// facts. Each permanent change calls `drop_model` first, which
+    /// backtracks to level 0. Cleared by any backtrack to level 0.
+    model_live: bool,
+    /// BVE elimination stack: each entry is an eliminated variable
+    /// (0-based) and the irredundant clauses that held it when it was
+    /// removed. `extend_model` replays it in reverse after a SAT solve,
+    /// so `value()` gives a model of the original formula.
+    elim_stack: Vec<(usize, Vec<Vec<Lit>>)>,
     /// When true, skip quad PB incremental updates during backtrack.
     /// Used when the caller will reset quad PB state externally.
     pub skip_backtrack_quad_pb: bool,
@@ -949,9 +967,49 @@ impl Solver {
             best_phase_set: false,
             conflict_limit: 0,
             ok: true,
+            model_live: false,
+            elim_stack: Vec::new(),
             skip_backtrack_quad_pb: false,
             mdd: None,
             spectral: None,
+        }
+    }
+
+    /// Give each variable eliminated by BVE a value that satisfies its
+    /// saved clauses. Variables are processed in reverse elimination
+    /// order: a clause saved for `v` may hold variables eliminated after
+    /// `v`, never before. A saved clause that is false under the current
+    /// model gets `v` set to its polarity there. All resolvents on `v`
+    /// hold in the model, so a positive and a negative clause of `v`
+    /// cannot both need `v`.
+    fn extend_model(&mut self) {
+        for i in (0..self.elim_stack.len()).rev() {
+            let v = self.elim_stack[i].0;
+            // Only touch a decision-level assignment: backtrack undoes it.
+            // A level-0 value (or no value) is left as it is.
+            if self.assigns[v] == LBool::Undef || self.level[v] == 0 {
+                continue;
+            }
+            for ci in 0..self.elim_stack[i].1.len() {
+                let clause = &self.elim_stack[i].1[ci];
+                if clause.iter().any(|&l| self.lit_value(l) == LBool::True) {
+                    continue;
+                }
+                if let Some(&l) = clause.iter().find(|&&l| var_of(l) == v) {
+                    self.assigns[v] = if l > 0 { LBool::True } else { LBool::False };
+                }
+            }
+        }
+    }
+
+    /// Undo the decisions of a model that `solve()` kept for `value()`.
+    /// Permanent constraints must be checked against level-0 facts only:
+    /// a kept model is one witness, not a set of facts. Frames from
+    /// `push_assume_frame` are not touched (they do not set the flag).
+    fn drop_model(&mut self) {
+        if self.model_live {
+            self.backtrack(0);
+            self.model_live = false;
         }
     }
 
@@ -986,6 +1044,7 @@ impl Solver {
         if !self.ok {
             return;
         }
+        self.drop_model();
         let lits: Vec<Lit> = lits.into_iter().collect();
 
         // Ensure all variables exist
@@ -1014,7 +1073,7 @@ impl Solver {
                         self.clause_lits.extend_from_slice(&lits);
                         self.clause_meta.push(ClauseMeta {
                             start,
-                            len: lits.len() as u16,
+                            len: lits.len() as u32,
                             learnt: false,
                             lbd: 0,
                             deleted: false,
@@ -1063,7 +1122,7 @@ impl Solver {
                     self.clause_lits.extend_from_slice(&lits);
                     self.clause_meta.push(ClauseMeta {
                         start,
-                        len: lits.len() as u16,
+                        len: lits.len() as u32,
                         learnt: false,
                         lbd: 0,
                         deleted: false,
@@ -1092,7 +1151,7 @@ impl Solver {
                 self.clause_lits.extend_from_slice(&lits);
                 self.clause_meta.push(ClauseMeta {
                     start,
-                    len: lits.len() as u16,
+                    len: lits.len() as u32,
                     learnt: false,
                     lbd: 0,
                     deleted: false,
@@ -1127,6 +1186,7 @@ impl Solver {
         if !self.ok {
             return;
         }
+        self.drop_model();
         if lits.len() < 2 {
             return;
         }
@@ -1171,7 +1231,7 @@ impl Solver {
         self.clause_lits.extend_from_slice(&order);
         self.clause_meta.push(ClauseMeta {
             start,
-            len: order.len() as u16,
+            len: order.len() as u32,
             learnt: true,
             lbd: 0,
             deleted: false,
@@ -1185,6 +1245,7 @@ impl Solver {
         if !self.ok {
             return;
         }
+        self.drop_model();
         assert_eq!(lits.len(), coeffs.len());
 
         // Ensure all variables exist
@@ -1215,7 +1276,10 @@ impl Solver {
     /// Add a pseudo-boolean equality: sum(coeffs[i] * lits[i]) = target.
     /// Encoded as two PB constraints: >= target AND sum(coeffs[i] * ¬lits[i]) >= sum(coeffs) - target.
     pub fn add_pb_eq(&mut self, lits: &[i32], coeffs: &[u32], target: u32) {
-        let total: u32 = coeffs.iter().sum();
+        let total: u32 = coeffs
+            .iter()
+            .try_fold(0u32, |acc, &c| acc.checked_add(c))
+            .expect("PB coefficient total does not fit in u32");
         // At least target
         self.add_pb_atleast(lits, coeffs, target);
         // At most target: negate all literals, bound = total - target
@@ -1236,6 +1300,7 @@ impl Solver {
         if !self.ok {
             return;
         }
+        self.drop_model();
         if values.is_empty() {
             self.ok = false;
             return;
@@ -1374,6 +1439,7 @@ impl Solver {
         if !self.ok {
             return;
         }
+        self.drop_model();
         assert_eq!(lits_a.len(), lits_b.len());
         assert_eq!(lits_a.len(), coeffs.len());
 
@@ -1402,8 +1468,8 @@ impl Solver {
             if self.quad_pb_var_watches[vb].last() != Some(&qi) {
                 self.quad_pb_var_watches[vb].push(qi);
             }
-            self.quad_pb_var_terms[va].push((qi, i as u16, true));
-            self.quad_pb_var_terms[vb].push((qi, i as u16, false));
+            self.quad_pb_var_terms[va].push((qi, i as u32, true));
+            self.quad_pb_var_terms[vb].push((qi, i as u32, false));
         }
 
         let terms: Vec<QuadPbTerm> = (0..lits_a.len())
@@ -1411,9 +1477,7 @@ impl Solver {
                 QuadPbTerm {
                     lit_a: lits_a[i],
                     lit_b: lits_b[i],
-                    coeff: coeffs[i] as u16,
-                    var_a: var_of(lits_a[i]) as u16,
-                    var_b: var_of(lits_b[i]) as u16,
+                    coeff: coeffs[i],
                     state: 1, // MAYBE
                     tv_offset: (if lits_a[i] < 0 { 2u8 } else { 0 })
                         + (if lits_b[i] < 0 { 1 } else { 0 }),
@@ -1424,7 +1488,7 @@ impl Solver {
             target,
             target_hi: target,
             num_terms: terms.len() as u32,
-            sums: [0, coeffs.iter().sum::<u32>() as i32, 0],
+            sums: [0, quad_pb_coeff_total(coeffs), 0],
             terms,
             stale: true, // must recompute: some vars may already be assigned
         });
@@ -1449,6 +1513,7 @@ impl Solver {
         if !self.ok {
             return;
         }
+        self.drop_model();
         if target_lo == target_hi {
             self.add_quad_pb_eq(lits_a, lits_b, coeffs, target_lo);
             return;
@@ -1486,17 +1551,15 @@ impl Solver {
             if self.quad_pb_var_watches[vb].last() != Some(&qi) {
                 self.quad_pb_var_watches[vb].push(qi);
             }
-            self.quad_pb_var_terms[va].push((qi, i as u16, true));
-            self.quad_pb_var_terms[vb].push((qi, i as u16, false));
+            self.quad_pb_var_terms[va].push((qi, i as u32, true));
+            self.quad_pb_var_terms[vb].push((qi, i as u32, false));
         }
 
         let terms: Vec<QuadPbTerm> = (0..lits_a.len())
             .map(|i| QuadPbTerm {
                 lit_a: lits_a[i],
                 lit_b: lits_b[i],
-                coeff: coeffs[i] as u16,
-                var_a: var_of(lits_a[i]) as u16,
-                var_b: var_of(lits_b[i]) as u16,
+                coeff: coeffs[i],
                 state: 1,
                 tv_offset: (if lits_a[i] < 0 { 2u8 } else { 0 })
                     + (if lits_b[i] < 0 { 1 } else { 0 }),
@@ -1506,7 +1569,7 @@ impl Solver {
             target: target_lo,
             target_hi,
             num_terms: terms.len() as u32,
-            sums: [0, coeffs.iter().sum::<u32>() as i32, 0],
+            sums: [0, quad_pb_coeff_total(coeffs), 0],
             terms,
             stale: true,
         });
@@ -1524,6 +1587,7 @@ impl Solver {
         if !self.ok {
             return;
         }
+        self.drop_model();
         let mut vars: Vec<usize> = Vec::with_capacity(vars_1based.len());
         for &v in vars_1based {
             let uv = v.unsigned_abs() as usize;
@@ -1603,6 +1667,7 @@ impl Solver {
         level_x_vars_1based: &[i32],
         level_y_vars_1based: &[i32],
     ) {
+        self.drop_model();
         assert_eq!(level_x_vars_1based.len(), depth);
         assert_eq!(level_y_vars_1based.len(), depth);
 
@@ -1999,6 +2064,8 @@ impl Solver {
         if self.config.lucky_phases {
             if let Some(result) = self.try_lucky_phase(assumption_level) {
                 if result {
+                    self.extend_model();
+                    self.model_live = true;
                     return Some(true); // keep model for value() queries
                 }
                 // Conflict — backtrack and fall through to normal search
@@ -2010,6 +2077,9 @@ impl Solver {
         // Only backtrack if UNSAT — keep model for value() queries if SAT.
         if result != Some(true) {
             self.backtrack(0);
+        } else {
+            self.extend_model();
+            self.model_live = true;
         }
         result
     }
@@ -2510,6 +2580,7 @@ impl Solver {
         if !self.ok {
             return;
         }
+        self.drop_model();
         for &lit in units {
             self.ensure_var(lit.unsigned_abs() as usize);
             let val = self.lit_value(lit);
@@ -2580,6 +2651,7 @@ impl Solver {
         if !self.ok {
             return 0;
         }
+        self.drop_model();
         // Propagate first
         if self.propagate().is_some() {
             self.ok = false;
@@ -2726,13 +2798,17 @@ impl Solver {
             return 0;
         }
 
-        // Apply substitutions to all non-deleted clauses
+        // Apply substitutions to all non-deleted clauses. A rewritten
+        // clause can hold a literal twice (dropped) or a literal and its
+        // negation (a tautology, deleted).
+        let mut seen = vec![false; num_lits];
         for m in &mut self.clause_meta {
             if m.deleted {
                 continue;
             }
             let start = m.start as usize;
             let len = m.len as usize;
+            let mut changed = false;
             for i in start..start + len {
                 let lit = self.clause_lits[i];
                 let v = var_of(lit);
@@ -2740,12 +2816,55 @@ impl Solver {
                 if r != (v + 1) as i32 {
                     // Substitute
                     self.clause_lits[i] = if lit > 0 { r } else { -r };
+                    changed = true;
                 }
+            }
+            if !changed {
+                continue;
+            }
+            let mut new_len = 0;
+            let mut tautology = false;
+            for i in start..start + len {
+                let lit = self.clause_lits[i];
+                if seen[lit_index(-lit)] {
+                    tautology = true;
+                }
+                if !seen[lit_index(lit)] {
+                    seen[lit_index(lit)] = true;
+                    self.clause_lits[start + new_len] = lit;
+                    new_len += 1;
+                }
+            }
+            for i in start..start + new_len {
+                seen[lit_index(self.clause_lits[i])] = false;
+            }
+            if tautology {
+                m.deleted = true;
+            } else {
+                m.len = new_len as u32;
             }
         }
 
         // Rebuild watches (substitution may have changed watched literals)
-        self.rebuild_watches();
+        // and propagate clauses that shrank to units.
+        self.settle_level0();
+        if !self.ok {
+            return equivs;
+        }
+
+        // Keep each substituted variable tied to its representative.
+        // Native constraints (XOR, PB, MDD, spectral) still name the
+        // substituted variable, `value()` must report it, and `repr` is
+        // not transitively closed (w -> v may point at a v that was itself
+        // substituted). Two binary clauses per equivalence fix all three.
+        for w in 0..n {
+            let r = repr[w];
+            let wl = (w + 1) as i32;
+            if r != wl {
+                self.add_clause([-wl, r]);
+                self.add_clause([wl, -r]);
+            }
+        }
 
         equivs
     }
@@ -2753,6 +2872,13 @@ impl Solver {
     /// Bounded variable elimination (BVE) preprocessing.
     /// Resolves out variables that appear in few clauses when the resolvent
     /// set is no larger than the original. Variables in `protected` are never eliminated.
+    /// Variables of native constraints (PB, set-PB, quad PB, XOR, MDD,
+    /// spectral) are never eliminated either.
+    /// The removed clauses go on an elimination stack, and each SAT
+    /// solve rebuilds the values of eliminated variables from it, so
+    /// `value()` gives a model of the original formula.
+    /// An eliminated variable must not appear in a later constraint or
+    /// assumption: put such variables in `protected`.
     /// Returns number of eliminated variables.
     pub fn preprocess_bve(&mut self) -> usize {
         self.preprocess_bve_with_protection(&[])
@@ -2763,6 +2889,7 @@ impl Solver {
         if !self.ok {
             return 0;
         }
+        self.drop_model();
         // Propagate first to simplify
         if self.propagate().is_some() {
             self.ok = false;
@@ -2802,6 +2929,27 @@ impl Solver {
                 skip_var[v] = true;
             }
         }
+        for pse in &self.pb_set_eq_constraints {
+            for &lit in &pse.lits {
+                skip_var[var_of(lit)] = true;
+            }
+        }
+        if let Some(ref mdd) = self.mdd {
+            for &v in mdd.level_x_var.iter().chain(mdd.level_y_var.iter()) {
+                if v < num_vars {
+                    skip_var[v] = true;
+                }
+            }
+        }
+        if let Some(ref spec) = self.spectral {
+            for v in 0..spec.num_seq_vars.min(num_vars) {
+                skip_var[v] = true;
+            }
+        }
+        // A variable already eliminated must not be eliminated again.
+        for &(v, _) in &self.elim_stack {
+            skip_var[v] = true;
+        }
 
         // Build and maintain occurrence lists
         let mut pos_occs: Vec<Vec<u32>> = vec![Vec::new(); num_vars];
@@ -2840,6 +2988,11 @@ impl Solver {
             if product > 50 {
                 break;
             } // limit resolvent explosion
+            // A resolvent unit from an earlier elimination may have
+            // fixed v at level 0 since the candidate list was built.
+            if self.assigns[v] != LBool::Undef {
+                continue;
+            }
 
             // Filter to non-deleted clauses
             let pos_valid: Vec<u32> = pos_occs[v]
@@ -2946,7 +3099,19 @@ impl Solver {
                 continue;
             }
 
-            // Elimination is beneficial: delete original clauses, add resolvents
+            // Elimination is beneficial: save the irredundant clauses of v
+            // for model reconstruction, delete them, and add resolvents.
+            let mut saved: Vec<Vec<Lit>> = Vec::new();
+            for &ci in pos_valid.iter().chain(neg_valid.iter()) {
+                let m = &self.clause_meta[ci as usize];
+                if !m.learnt {
+                    saved.push(
+                        self.clause_lits[m.start as usize..(m.start as usize + m.len as usize)]
+                            .to_vec(),
+                    );
+                }
+            }
+            self.elim_stack.push((v, saved));
             for &ci in &pos_valid {
                 self.clause_meta[ci as usize].deleted = true;
             }
@@ -2954,30 +3119,21 @@ impl Solver {
                 self.clause_meta[ci as usize].deleted = true;
             }
 
-            // Add resolvents as new clauses
+            // Add resolvents as new clauses. Units are stored as clauses
+            // too: the watch lists are stale until the end of this pass,
+            // so propagating here could miss resolvents that are already
+            // false. `settle_level0` handles units after the pass.
             for resolvent in &resolvents {
                 if resolvent.is_empty() {
                     self.ok = false;
                     return eliminated;
-                } else if resolvent.len() == 1 {
-                    let lit = resolvent[0];
-                    if self.lit_value(lit) == LBool::Undef {
-                        self.enqueue(lit, Reason::Decision);
-                        if self.propagate().is_some() {
-                            self.ok = false;
-                            return eliminated;
-                        }
-                    } else if self.lit_value(lit) == LBool::False {
-                        self.ok = false;
-                        return eliminated;
-                    }
                 } else {
                     let ci = self.clause_meta.len() as u32;
                     let start = self.clause_lits.len() as u32;
                     self.clause_lits.extend_from_slice(resolvent);
                     self.clause_meta.push(ClauseMeta {
                         start,
-                        len: resolvent.len() as u16,
+                        len: resolvent.len() as u32,
                         learnt: false,
                         lbd: 0,
                         deleted: false,
@@ -2997,10 +3153,53 @@ impl Solver {
             eliminated += 1;
         }
 
-        // Rebuild all watches from scratch (clean and correct)
-        self.rebuild_watches();
+        // Rebuild all watches, propagate new units, and catch resolvents
+        // that are false at level 0.
+        self.settle_level0();
 
         eliminated
+    }
+
+    /// Bring the clause database to a clean level-0 state after a pass
+    /// that edits clauses without the watch lists (BVE): drop satisfied
+    /// clauses and false literals, rebuild the watches, and propagate
+    /// clauses that became unit, until no unit is left. Sets `ok = false`
+    /// on a level-0 conflict.
+    fn settle_level0(&mut self) {
+        loop {
+            self.simplify_clauses_at_level0();
+            if !self.ok {
+                return;
+            }
+            self.rebuild_watches();
+            let mut units: Vec<(Lit, u32)> = Vec::new();
+            for (ci, m) in self.clause_meta.iter().enumerate() {
+                if !m.deleted && m.len == 1 {
+                    units.push((self.clause_lits[m.start as usize], ci as u32));
+                }
+            }
+            let mut assigned = false;
+            for (lit, ci) in units {
+                match self.lit_value(lit) {
+                    LBool::Undef => {
+                        self.enqueue(lit, Reason::Clause(ci));
+                        assigned = true;
+                    }
+                    LBool::False => {
+                        self.ok = false;
+                        return;
+                    }
+                    LBool::True => {}
+                }
+            }
+            if !assigned {
+                return;
+            }
+            if self.propagate().is_some() {
+                self.ok = false;
+                return;
+            }
+        }
     }
 
     /// Rebuild all watch lists from the clause database.
@@ -3034,6 +3233,7 @@ impl Solver {
         if !self.ok {
             return 0;
         }
+        self.drop_model();
         if self.propagate().is_some() {
             self.ok = false;
             return 0;
@@ -3084,7 +3284,7 @@ impl Solver {
                 self.ok = false;
                 return;
             }
-            self.clause_meta[ci].len = new_len as u16;
+            self.clause_meta[ci].len = new_len as u32;
         }
     }
 
@@ -3123,6 +3323,7 @@ impl Solver {
     /// Inject clauses into the solver (for warm-starting with transferred clauses).
     /// Clauses are added as learnt with the given LBD.
     pub fn inject_clauses(&mut self, clauses: &[Vec<Lit>], lbd: u8) {
+        self.drop_model();
         for clause in clauses {
             if clause.len() < 2 {
                 continue;
@@ -3140,7 +3341,7 @@ impl Solver {
             let ci = self.clause_meta.len() as u32;
             self.clause_meta.push(ClauseMeta {
                 start,
-                len: clause.len() as u16,
+                len: clause.len() as u32,
                 learnt: true,
                 lbd,
                 deleted: false,
@@ -3459,7 +3660,7 @@ impl Solver {
                     self.clause_lits.extend_from_slice(&short_lits);
                     self.clause_meta.push(ClauseMeta {
                         start: new_start,
-                        len: short_lits.len() as u16,
+                        len: short_lits.len() as u32,
                         learnt: true,
                         lbd,
                         deleted: false,
@@ -3823,7 +4024,7 @@ impl Solver {
                         }
                         self.clause_meta.push(ClauseMeta {
                             start: cs as u32,
-                            len: cn as u16,
+                            len: cn as u32,
                             learnt: true,
                             deleted: false,
                             lbd: cn.min(255) as u8,
@@ -4957,6 +5158,9 @@ impl Solver {
 
     /// Backtrack to the given decision level.
     fn backtrack(&mut self, level: u32) {
+        if level == 0 {
+            self.model_live = false;
+        }
         if self.decision_level() <= level {
             return;
         }
@@ -5059,7 +5263,7 @@ impl Solver {
         self.clause_lits.extend_from_slice(&lits);
         self.clause_meta.push(ClauseMeta {
             start,
-            len: lits.len() as u16,
+            len: lits.len() as u32,
             learnt: true,
             lbd: lbd as u8,
             deleted: false,
@@ -7025,5 +7229,246 @@ mod tests {
             "PbSetEq + quad_pb + canonical boundary should be SAT — the canonical middle X, Y is a valid completion.  \
              This is the n=18 turyn open-search regression manifesting as a pure radical-level test."
         );
+    }
+
+
+    // ---- PR #40 review: regression tests -------------------------------
+
+    /// True iff the solver's model satisfies every clause in `clauses`.
+    fn model_satisfies(s: &Solver, clauses: &[Vec<i32>]) -> bool {
+        clauses.iter().all(|c| {
+            c.iter().any(|&l| s.value(l.abs()) == Some(l > 0))
+        })
+    }
+
+    /// Small deterministic generator for random CNF.
+    fn lcg(state: &mut u64) -> u64 {
+        *state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        *state >> 33
+    }
+
+    /// Brute-force satisfiability over `n` variables.
+    fn brute_sat(n: usize, clauses: &[Vec<i32>]) -> bool {
+        (0u32..(1 << n)).any(|bits| {
+            clauses.iter().all(|c| {
+                c.iter().any(|&l| ((bits >> (l.unsigned_abs() - 1)) & 1 == 1) == (l > 0))
+            })
+        })
+    }
+
+    // Finding 1: a kept model is not a set of level-0 facts.
+
+    #[test]
+    fn add_unit_after_sat_is_not_checked_against_model() {
+        let mut s = Solver::new();
+        s.add_clause([1, 2]);
+        assert_eq!(s.solve(), Some(true));
+        let v1 = s.value(1).unwrap();
+        s.add_clause([if v1 { -1 } else { 1 }]);
+        assert!(s.is_ok());
+        assert_eq!(s.solve(), Some(true));
+        assert_eq!(s.value(1), Some(!v1));
+        assert!(model_satisfies(&s, &[vec![1, 2]]));
+    }
+
+    #[test]
+    fn blocking_clauses_without_reset_enumerate_all_models() {
+        let mut s = Solver::new();
+        s.add_clause([1, 2]);
+        let mut count = 0;
+        while s.solve() == Some(true) {
+            count += 1;
+            assert!(count <= 3, "more models than exist");
+            let block: Vec<i32> =
+                (1..=2).map(|v| if s.value(v).unwrap() { -v } else { v }).collect();
+            s.add_clause(block); // no reset(): add_clause must handle it
+        }
+        assert_eq!(count, 3);
+    }
+
+    #[test]
+    fn add_xor_after_sat_is_not_checked_against_model() {
+        let mut s = Solver::new();
+        s.add_clause([1, 2]);
+        assert_eq!(s.solve(), Some(true));
+        let parity = !(s.value(1).unwrap() ^ s.value(2).unwrap());
+        s.add_xor(&[1, 2], parity);
+        assert!(s.is_ok());
+        assert_eq!(s.solve(), Some(true));
+        assert_eq!(s.value(1).unwrap() ^ s.value(2).unwrap(), parity);
+    }
+
+    #[test]
+    fn add_pb_and_unit_batch_after_sat_are_not_checked_against_model() {
+        let mut s = Solver::new();
+        s.add_clause([1, 2]);
+        assert_eq!(s.solve(), Some(true));
+        let opp1 = if s.value(1).unwrap() { -1 } else { 1 };
+        s.add_pb_atleast(&[opp1], &[1], 1);
+        assert!(s.is_ok());
+        assert_eq!(s.solve(), Some(true));
+        let opp2 = if s.value(2).unwrap() { -2 } else { 2 };
+        s.add_unit_clauses_batch(&[opp2]);
+        let r = s.solve();
+        assert_eq!(r, Some(brute_sat(2, &[vec![1, 2], vec![opp1], vec![opp2]])));
+    }
+
+    #[test]
+    fn simplify_after_sat_keeps_clauses_satisfied_only_by_model() {
+        let mut s = Solver::new();
+        s.add_clause([1, 2]);
+        s.add_clause([-1, -2]);
+        assert_eq!(s.solve(), Some(true));
+        s.simplify(); // must not delete clauses that only the model satisfies
+        let v1 = s.value(1).unwrap_or(true);
+        s.add_clause([if v1 { -1 } else { 1 }]);
+        assert_eq!(s.solve(), Some(true));
+        assert!(model_satisfies(&s, &[vec![1, 2], vec![-1, -2]]));
+    }
+
+    #[test]
+    fn deferred_clause_in_assume_frame_keeps_the_frame() {
+        let mut s = Solver::new();
+        s.add_clause([1, 2, 3]);
+        assert_eq!(s.push_assume_frame(&[1]), Some(true));
+        assert_eq!(s.current_decision_level(), 1);
+        s.add_clause_deferred(&[2, 3]);
+        assert_eq!(s.current_decision_level(), 1);
+        assert_eq!(s.value(1), Some(true));
+    }
+
+    // Finding 2: SCC substitution must keep native constraints sound.
+
+    #[test]
+    fn scc_with_xor_stays_unsat() {
+        let mut s = Solver::new();
+        s.add_clause([1, 2]);
+        s.add_clause([-1, -2]);
+        s.add_xor(&[1, 2], false);
+        s.preprocess_scc_equivalences();
+        assert_eq!(s.solve(), Some(false));
+    }
+
+    #[test]
+    fn scc_with_pb_set_eq_stays_unsat() {
+        let mut s = Solver::new();
+        s.add_clause([1, 2]);
+        s.add_clause([-1, -2]);
+        s.add_pb_set_eq(&[1, 2], &[0, 2]); // 1 == 2, no propagation at add
+        s.preprocess_scc_equivalences();
+        assert_eq!(s.solve(), Some(false));
+    }
+
+    #[test]
+    fn scc_substituted_var_value_matches_representative() {
+        let mut s = Solver::new();
+        s.add_clause([-1, 2]); // 1 <-> 2
+        s.add_clause([1, -2]);
+        s.add_clause([-1, 3]); // forces 1 false
+        s.add_clause([-1, -3]);
+        assert!(s.preprocess_scc_equivalences() > 0);
+        assert_eq!(s.solve(), Some(true));
+        assert_eq!(s.value(1), Some(false));
+        assert_eq!(s.value(2), Some(false));
+    }
+
+    // Finding 3: BVE must reconstruct eliminated variables.
+
+    #[test]
+    fn bve_model_satisfies_original_clauses() {
+        let mut s = Solver::new();
+        let cls = vec![vec![1, 2], vec![-1, -2]];
+        for c in &cls {
+            s.add_clause(c.iter().copied());
+        }
+        assert!(s.preprocess_bve() > 0);
+        assert_eq!(s.solve(), Some(true));
+        assert!(model_satisfies(&s, &cls));
+    }
+
+    #[test]
+    fn bve_skips_pb_set_eq_vars() {
+        let mut s = Solver::new();
+        s.add_clause([1, 2]);
+        s.add_clause([-1, -2]);
+        s.add_pb_set_eq(&[1, 2], &[0, 2]); // 1 == 2: contradicts 1 == -2
+        s.preprocess_bve();
+        assert_eq!(s.solve(), Some(false));
+    }
+
+    #[test]
+    fn scc_and_bve_random_cnf_models_are_valid() {
+        let mut st = 12345u64;
+        for _round in 0..300 {
+            let n = 6 + (lcg(&mut st) % 4) as usize;
+            let m = 8 + (lcg(&mut st) % 18) as usize;
+            let mut cls: Vec<Vec<i32>> = Vec::new();
+            for _ in 0..m {
+                let k = 2 + (lcg(&mut st) % 2) as usize;
+                let mut c: Vec<i32> = Vec::new();
+                while c.len() < k {
+                    let v = 1 + (lcg(&mut st) % n as u64) as i32;
+                    if c.iter().any(|&l| l.abs() == v) {
+                        continue;
+                    }
+                    c.push(if lcg(&mut st) & 1 == 1 { v } else { -v });
+                }
+                cls.push(c);
+            }
+            let expect = brute_sat(n, &cls);
+            for mode in 0..3 {
+                let mut s = Solver::new();
+                for c in &cls {
+                    s.add_clause(c.iter().copied());
+                }
+                s.ensure_var(n);
+                if mode != 1 {
+                    s.preprocess_scc_equivalences();
+                }
+                if mode != 0 {
+                    s.preprocess_bve();
+                }
+                let r = s.solve();
+                assert_eq!(r, Some(expect), "mode {mode} clauses {cls:?}");
+                if expect {
+                    assert!(model_satisfies(&s, &cls), "mode {mode} clauses {cls:?}");
+                }
+            }
+        }
+    }
+
+    // Finding 4: no truncation at the u16 boundary.
+
+    #[test]
+    fn clause_longer_than_u16_is_kept_whole() {
+        let mut s = Solver::new();
+        s.add_clause(1..=65538);
+        s.add_clause([-1]);
+        s.add_clause([-2]);
+        assert_eq!(s.solve(), Some(true));
+        assert!((3..=65538).any(|v| s.value(v) == Some(true)));
+        let mut out = Vec::new();
+        s.dump_dimacs(&mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+        assert!(text.lines().any(|l| l.split_whitespace().count() == 65539));
+    }
+
+    #[test]
+    fn quad_pb_coeff_above_u16_is_not_truncated() {
+        let mut s = Solver::new();
+        s.add_quad_pb_eq(&[1], &[2], &[70000], 70000);
+        assert_eq!(s.solve(), Some(true));
+        assert_eq!(s.value(1), Some(true));
+        assert_eq!(s.value(2), Some(true));
+    }
+
+    #[test]
+    fn quad_pb_var_index_above_u16_is_not_truncated() {
+        let mut s = Solver::new();
+        s.add_quad_pb_eq(&[70000], &[70001], &[1], 1);
+        s.add_clause([-4465]); // the truncated index of var 70001 (0-based 4464)
+        assert_eq!(s.solve(), Some(true));
+        assert_eq!(s.value(70000), Some(true));
+        assert_eq!(s.value(70001), Some(true));
     }
 }
