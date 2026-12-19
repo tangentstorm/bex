@@ -65,7 +65,7 @@ slowtests = []
 coz = ["dep:coz"]
 
 [workspace]
-members = ["py", "api", "ffi"]
+members = ["py", "api", "ffi", "radical"]
 
 [profile.release]
 opt-level = 3
@@ -88,6 +88,7 @@ rusqlite = { version = "0.31", features = ["bundled"] }
 coz = { version = "0.1", optional = true }
 serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
+radical = { path = "radical" }
 
 [dev-dependencies]
 divan = "0.1.21"
