@@ -239,6 +239,53 @@ impl BddBase {
       counts.insert(nid, hi_count + lo_count);});
     counts[&n]}
 
+  /// Existentially quantify out all variables in `vars`: exists vars. n
+  pub fn exists(&mut self, n: NID, vars: &[VID]) -> NID {
+    if n.is_const() || vars.is_empty() { return n; }
+    let var_set: fxhash::FxHashSet<VID> = vars.iter().copied().collect();
+    let min_ix = vars.iter().map(|v| v.var_ix()).min().unwrap();
+    let mut cache = fxhash::FxHashMap::default();
+    self.exists_aux(n, &var_set, min_ix, &mut cache) }
+
+  fn exists_aux(&mut self, n: NID, vars: &fxhash::FxHashSet<VID>, min_ix: usize,
+                cache: &mut fxhash::FxHashMap<NID, NID>) -> NID {
+    if n.is_const() { return n; }
+    let v = n.vid();
+    if v.is_var() && v.var_ix() < min_ix { return n; }
+    if let Some(&r) = cache.get(&n) { return r; }
+    let (hi, lo) = self.tup(n);
+    let hi_q = self.exists_aux(hi, vars, min_ix, cache);
+    let lo_q = self.exists_aux(lo, vars, min_ix, cache);
+    let res = if vars.contains(&v) { self.or(hi_q, lo_q) }
+              else { self.ite(NID::from_vid(v), hi_q, lo_q) };
+    cache.insert(n, res);
+    res }
+
+  /// Universally quantify out all variables in `vars`: forall vars. n = !(exists vars. !n)
+  pub fn forall(&mut self, n: NID, vars: &[VID]) -> NID {
+    if n.is_const() || vars.is_empty() { return n; }
+    !self.exists(!n, vars) }
+
+  /// Count satisfying assignments of `n` over a domain of `num_vars` variables.
+  /// Handles both missing top variables and sparse variable subsets (e.g. even/odd
+  /// pre/post state variables), without shifting by variable index.
+  pub fn sat_count_for_vars(&self, n: NID, num_vars: usize) -> u64 {
+    let mut cache = fxhash::FxHashMap::default();
+    let p = self.sat_prob_aux(n, &mut cache);
+    if p == 0.0 { return 0; }
+    let exp = num_vars.min(i32::MAX as usize) as i32;
+    (p * 2.0_f64.powi(exp)).round() as u64 }
+
+  fn sat_prob_aux(&self, n: NID, cache: &mut fxhash::FxHashMap<NID, f64>) -> f64 {
+    if n == O { return 0.0; }
+    if n == I { return 1.0; }
+    if n.is_inv() { return 1.0 - self.sat_prob_aux(!n, cache); }
+    if let Some(&p) = cache.get(&n) { return p; }
+    let (hi, lo) = self.tup(n);
+    let p = 0.5 * (self.sat_prob_aux(hi, cache) + self.sat_prob_aux(lo, cache));
+    cache.insert(n, p);
+    p }
+
   /// return supports for all nids in the list and all their descendents.
   /// used in reorder_by_force()
   pub fn all_supports(&self, nids:&[NID])->HashMap<NID,HashSet<VID>> {

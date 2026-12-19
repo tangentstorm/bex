@@ -201,3 +201,41 @@ fn hs<T: Eq+Hash>(xs: Vec<T>)->HashSet<T> { <HashSet<T>>::from_iter(xs) }
   cur = next.unwrap();
   assert_eq!(cur.cube(), vec![(X1, true), (X2, true), (X3, true)], "we should get both solutions for x2");
   assert!(base.next_solution(cur).is_none(), "Should have only two solutions"); }
+
+
+#[test] fn test_exists_and_forall() {
+  use crate::nid::named::{x0, x1, x2};
+  use crate::vid::named::{x0 as X0, x1 as X1, x2 as X2};
+  let mut base = BddBase::new();
+  base.set_direct_ite(true);
+
+  let f = base.ite(x0, x1, x2);
+  let ex0 = base.exists(f, &[X0]);
+  assert_eq!(ex0, base.or(x1, x2));
+  let fa0 = base.forall(f, &[X0]);
+  assert_eq!(fa0, base.and(x1, x2));
+  assert_eq!(base.exists(f, &[X0, X1]), I);
+  assert_eq!(base.forall(f, &[X0, X1]), O);
+  let g = base.and(x0, x1);
+  assert_eq!(base.exists(g, &[X2]), g);
+  assert_eq!(base.forall(g, &[X2]), g);
+  assert_eq!(base.exists(!g, &[X0]), I);
+  assert_eq!(base.forall(!g, &[X0]), !x1);
+}
+
+#[test] fn test_sat_count_for_vars() {
+  use crate::nid::named::{x0, x2};
+  let mut base = BddBase::new();
+  base.set_direct_ite(true);
+  assert_eq!(base.sat_count_for_vars(O, 4), 0);
+  assert_eq!(base.sat_count_for_vars(I, 4), 16);
+  let n = base.and(x0, x2);
+  assert_eq!(base.sat_count_for_vars(n, 2), 1);
+  assert_eq!(base.sat_count_for_vars(n, 4), 4);
+  assert_eq!(base.sat_count_for_vars(!n, 4), 12);
+  let x70 = NID::from_vid(VID::var(70));
+  let x71 = NID::from_vid(VID::var(71));
+  let hi_and = base.and(x70, x71);
+  assert_eq!(base.sat_count_for_vars(hi_and, 2), 1);
+  assert_eq!(base.sat_count_for_vars(hi_and, 4), 4);
+}
