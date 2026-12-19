@@ -1506,8 +1506,12 @@ impl SwapSolver {
     //    that, I expect this whole algorithm to break down anyway.
 
     if p.len() < q.len() { p = p.iter().cycle().take(q.len()).cloned().collect(); }
-    // a constant replacement has a 1-entry table; stretch it to match p.
-    if q.len() < p.len() { q = vec![q[0]; p.len()]; }
+    // Same in the other direction: tbl() also branches from the top var in sx,
+    // not the top row of src. When repeated operands collapse the replacement
+    // (to a constant, or to a function that skips the top src rows), q is
+    // smaller than p. Both tables use the lowest rows above rv as their low
+    // bits, so cycle the whole of q to match p.
+    if q.len() < p.len() { q = q.iter().cycle().take(p.len()).cloned().collect(); }
 
     // 4. let r = the partial truth table for result at row rv.
     let r:Vec<NID> = p.iter().zip(q.iter()).map(|(&pi,&qi)|

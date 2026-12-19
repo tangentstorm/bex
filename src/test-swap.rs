@@ -605,6 +605,39 @@ mod test_bex30_repeated_vids {
     assert_eq!(nested_const_sols(false), set(3, |_| false)); // v0 = 0, so v1 = 0
   }
 
+  /// Substitute a repeated-VID definition inside a larger context:
+  /// v1 = v0 & ctx, then v0 = rpn. Returns the satisfying assignments of v1.
+  fn nested_sols(ctx:NID, rpn:Vec<NID>, nvars:usize)->Vec<usize> {
+    let mut ss = SwapSolver::new();
+    let (v0, v1) = (VID::vir(0), VID::vir(1));
+    let top = ss.init(v1);
+    let top = ss.subst(top, v1, &Ops::RPN(vec![NID::from_vid(v0), ctx, ops::AND.to_nid()]));
+    let r = ss.subst(top, v0, &Ops::RPN(rpn));
+    (0..(1usize<<nvars)).filter(|&m| {
+      let bits:Vec<bool> = (0..nvars).map(|i| (m>>i)&1 == 1).collect();
+      eval_dst(&ss, r, &bits) }).collect() }
+
+  /// Repeats can collapse the replacement to a nonconstant function that does
+  /// not branch on the top src row. Then tbl(sx) is smaller than tbl(dx), and
+  /// sub must cycle the whole replacement table, not repeat its first entry.
+  #[test] fn test_nested_nonconstant_collapse() {
+    let (maj, ite) = (ops::MAJ.to_nid(), ops::ITE.to_nid());
+    // the Codex example: v0 = maj(x0, x0, x1) = x0, so v1 = x0 & x1
+    assert_eq!(nested_sols(xv(1), vec![xv(0), xv(0), xv(1), maj], 2), set(2, |b| b[0] && b[1]));
+    // same, but the result is the other src var: maj(x0, x1, x1) = x1
+    assert_eq!(nested_sols(xv(0), vec![xv(0), xv(1), xv(1), maj], 2), set(2, |b| b[0] && b[1]));
+    // negated collapse: maj(x0, !x0, !x1) = !x1, context var in src
+    assert_eq!(nested_sols(xv(0), vec![xv(0), !xv(0), !xv(1), maj], 2), set(2, |b| b[0] && !b[1]));
+    // ite(x0, x1, x1) = x1, context var outside src
+    assert_eq!(nested_sols(xv(2), vec![xv(0), xv(1), xv(1), ite], 3), set(3, |b| b[1] && b[2]));
+    // ite(x1, x0, x0) = x0, context var outside src
+    assert_eq!(nested_sols(xv(2), vec![xv(1), xv(0), xv(0), ite], 3), set(3, |b| b[0] && b[2]));
+    // context var outside src: maj(x0, x1, x1) = x1
+    assert_eq!(nested_sols(xv(2), vec![xv(0), xv(1), xv(1), maj], 3), set(3, |b| b[1] && b[2]));
+    // no collapse: the full-width path still works in the same context
+    assert_eq!(nested_sols(xv(2), vec![xv(0), xv(1), ops::XOR.to_nid()], 3),
+      set(3, |b| (b[0] != b[1]) && b[2])); }
+
   #[test] fn test_three_vars_repeats() {
     let mut a = ASTBase::empty(); let v = vars(&mut a, 3);
     let (x,y,z) = (v[0], v[1], v[2]);
