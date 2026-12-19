@@ -201,3 +201,92 @@ fn hs<T: Eq+Hash>(xs: Vec<T>)->HashSet<T> { <HashSet<T>>::from_iter(xs) }
   cur = next.unwrap();
   assert_eq!(cur.cube(), vec![(X1, true), (X2, true), (X3, true)], "we should get both solutions for x2");
   assert!(base.next_solution(cur).is_none(), "Should have only two solutions"); }
+
+
+#[test] fn test_exists_and_forall() {
+  use crate::nid::named::{x0, x1, x2};
+  use crate::vid::named::{x0 as X0, x1 as X1, x2 as X2};
+  let mut base = BddBase::new();
+  base.set_direct_ite(true);
+
+  let f = base.ite(x0, x1, x2);
+  let ex0 = base.exists(f, &[X0]);
+  assert_eq!(ex0, base.or(x1, x2));
+  let fa0 = base.forall(f, &[X0]);
+  assert_eq!(fa0, base.and(x1, x2));
+  assert_eq!(base.exists(f, &[X0, X1]), I);
+  assert_eq!(base.forall(f, &[X0, X1]), O);
+  let g = base.and(x0, x1);
+  assert_eq!(base.exists(g, &[X2]), g);
+  assert_eq!(base.forall(g, &[X2]), g);
+  assert_eq!(base.exists(!g, &[X0]), I);
+  assert_eq!(base.forall(!g, &[X0]), !x1);
+}
+
+#[test] fn test_sat_count_for_vars() {
+  use crate::nid::named::{x0, x2};
+  let mut base = BddBase::new();
+  base.set_direct_ite(true);
+  assert_eq!(base.sat_count_for_vars(O, 4), 0);
+  assert_eq!(base.sat_count_for_vars(I, 4), 16);
+  let n = base.and(x0, x2);
+  assert_eq!(base.sat_count_for_vars(n, 2), 1);
+  assert_eq!(base.sat_count_for_vars(n, 4), 4);
+  assert_eq!(base.sat_count_for_vars(!n, 4), 12);
+  let x70 = NID::from_vid(VID::var(70));
+  let x71 = NID::from_vid(VID::var(71));
+  let hi_and = base.and(x70, x71);
+  assert_eq!(base.sat_count_for_vars(hi_and, 2), 1);
+  assert_eq!(base.sat_count_for_vars(hi_and, 4), 4);
+}
+
+/// Codex finding on PR #42: the quantifier cutoff panicked on virtual VIDs.
+/// Covers: only Vir vars, mixed Var/Vir vars, a Vir var below a Var node, forall.
+#[test] fn test_exists_forall_virtual_vids() {
+  use crate::nid::named::{x0, x1};
+  use crate::vid::named::{x0 as X0};
+  let mut base = BddBase::new();
+  let (v0, v1) = (NID::vir(0), NID::vir(1));
+  let (vv0, vv1) = (VID::vir(0), VID::vir(1));
+  assert_eq!(base.exists(v0, &[vv0]), I);
+  assert_eq!(base.forall(v0, &[vv0]), O);
+  let f = base.and(v0, x0);
+  assert_eq!(base.exists(f, &[vv0]), x0);
+  assert_eq!(base.exists(f, &[X0]), v0);
+  assert_eq!(base.exists(f, &[vv0, X0]), I);
+  assert_eq!(base.forall(f, &[vv0, X0]), O);
+  let g = base.or(v1, x1);
+  assert_eq!(base.forall(g, &[vv1]), x1);
+  // V1 is above every Var, so a cutoff at vv1 must not skip the Var nodes wrongly:
+  let h = base.ite(v1, v0, x0);
+  assert_eq!(base.exists(h, &[vv0]), base.or(v1, x0));
+  assert_eq!(base.exists(h, &[vv1]), base.or(v0, x0)); }
+
+/// Codex finding on PR #42: sat_count_for_vars lost exactness above 2^53.
+/// Covers: complemented edge near zero, counts above 2^53, the big-integer
+/// path (support > 126 vars), saturation, and num_vars below the support.
+#[test] fn test_sat_count_for_vars_exact() {
+  let mut base = BddBase::new();
+  let xs: Vec<NID> = (0..130).map(|i| NID::var(i)).collect();
+  let or_n = |base: &mut BddBase, n: usize| xs[..n].iter().fold(O, |a, &x| base.or(a, x));
+  let and_n = |base: &mut BddBase, n: usize| xs[..n].iter().fold(I, |a, &x| base.and(a, x));
+  let or54 = or_n(&mut base, 54);
+  assert_eq!(base.sat_count_for_vars(!or54, 54), 1);
+  assert_eq!(base.sat_count_for_vars(!or54, 60), 64);
+  assert_eq!(base.sat_count_for_vars(or54, 54), (1u64 << 54) - 1);
+  assert_eq!(base.sat_count_for_vars(or54, 64), u64::MAX - ((1u64 << 10) - 1));
+  assert_eq!(base.sat_count_for_vars(or54, 65), u64::MAX); // 2^65 - 2^11 saturates
+  // u128 path at its upper bound and the BigCount path above it:
+  for &n in &[126usize, 127, 130] {
+    let o = or_n(&mut base, n); let a = and_n(&mut base, n);
+    assert_eq!(base.sat_count_for_vars(!o, n), 1, "!or{}", n);
+    assert_eq!(base.sat_count_for_vars(a, n), 1, "and{}", n);
+    assert_eq!(base.sat_count_for_vars(a, n + 63), 1u64 << 63, "and{} over {}", n, n + 63);
+    assert_eq!(base.sat_count_for_vars(o, n), u64::MAX, "or{} saturates", n);
+    assert_eq!(base.sat_count_for_vars(!a, n - 1), u64::MAX, "!and{} saturates", n);
+    // num_vars below the support: rounded down
+    assert_eq!(base.sat_count_for_vars(a, n - 1), 0, "and{} over {}", n, n - 1); }
+  assert_eq!(base.sat_count_for_vars(I, 200), u64::MAX);
+  assert_eq!(base.sat_count_for_vars(I, 63), 1u64 << 63);
+  assert_eq!(base.sat_count_for_vars(I, 0), 1);
+  assert_eq!(base.sat_count_for_vars(O, 200), 0); }

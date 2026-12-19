@@ -41,11 +41,13 @@ pub struct bex_swap_t {
 }
 
 #[repr(C)]
+#[derive(Copy, Clone)]
 pub struct bex_nid_t {
     nid: u64,
 }
 
 #[repr(C)]
+#[derive(Copy, Clone)]
 pub struct bex_vid_t {
     vid: u32,
 }
@@ -374,6 +376,145 @@ pub extern "C" fn bex_ast_len(ast: *mut bex_ast_t) -> usize {
     })
 }
 
+/// Existentially quantify out `vars[0..len]` from `n` in `bdd`.
+#[no_mangle]
+pub extern "C" fn bex_bdd_exists(
+    bdd: *mut bex_bdd_t,
+    n: bex_nid_t,
+    vars: *const bex_vid_t,
+    len: usize,
+) -> bex_nid_t {
+    with_bdd_mut(bdd, |base| {
+        let nid = NID::_from_u64(n.nid);
+        if len == 0 {
+            return n;
+        }
+        if vars.is_null() {
+            return ffi_nid_default();
+        }
+        let slice = unsafe { std::slice::from_raw_parts(vars, len) };
+        let vids: Vec<VID> = slice.iter().map(|v| VID::var(v.vid)).collect();
+        bex_nid_t { nid: base.exists(nid, &vids)._to_u64() }
+    })
+}
+
+/// Universally quantify out `vars[0..len]` from `n` in `bdd`.
+#[no_mangle]
+pub extern "C" fn bex_bdd_forall(
+    bdd: *mut bex_bdd_t,
+    n: bex_nid_t,
+    vars: *const bex_vid_t,
+    len: usize,
+) -> bex_nid_t {
+    with_bdd_mut(bdd, |base| {
+        let nid = NID::_from_u64(n.nid);
+        if len == 0 {
+            return n;
+        }
+        if vars.is_null() {
+            return ffi_nid_default();
+        }
+        let slice = unsafe { std::slice::from_raw_parts(vars, len) };
+        let vids: Vec<VID> = slice.iter().map(|v| VID::var(v.vid)).collect();
+        bex_nid_t { nid: base.forall(nid, &vids)._to_u64() }
+    })
+}
+
+/// Simultaneously substitute `from_vars[i] -> to_nids[i]` for `i in 0..len` in `n`.
+#[no_mangle]
+pub extern "C" fn bex_bdd_subst(
+    bdd: *mut bex_bdd_t,
+    n: bex_nid_t,
+    from_vars: *const bex_vid_t,
+    to_nids: *const bex_nid_t,
+    len: usize,
+) -> bex_nid_t {
+    with_bdd_mut(bdd, |base| {
+        let nid = NID::_from_u64(n.nid);
+        if len == 0 {
+            return n;
+        }
+        if from_vars.is_null() || to_nids.is_null() {
+            return ffi_nid_default();
+        }
+        let from_slice = unsafe { std::slice::from_raw_parts(from_vars, len) };
+        let to_slice = unsafe { std::slice::from_raw_parts(to_nids, len) };
+        let mut kv = std::collections::HashMap::with_capacity(len);
+        for i in 0..len {
+            kv.insert(VID::var(from_slice[i].vid), NID::_from_u64(to_slice[i].nid));
+        }
+        bex_nid_t { nid: base.eval(nid, &kv)._to_u64() }
+    })
+}
+
+/// Count satisfying assignments of `n` over a domain of `num_vars` variables.
+#[no_mangle]
+pub extern "C" fn bex_bdd_solution_count_for_vars(
+    bdd: *mut bex_bdd_t,
+    n: bex_nid_t,
+    num_vars: usize,
+) -> u64 {
+    with_bdd_ref(bdd, ffi_u64_default(), |base| {
+        let nid = NID::_from_u64(n.nid);
+        base.sat_count_for_vars(nid, num_vars)
+    })
+}
+
+/// Return the total number of allocated BDD nodes in `bdd`.
+#[no_mangle]
+pub extern "C" fn bex_bdd_len(bdd: *mut bex_bdd_t) -> usize {
+    with_bdd_ref(bdd, ffi_usize_default(), |base| base.len())
+}
+
+/// Decompose a non-constant BDD node `n` into its top variable and `(hi, lo)` children.
+/// Returns `false` if `bdd` is null, `n` is constant, or any output pointer is null.
+#[no_mangle]
+pub extern "C" fn bex_bdd_get_vhl(
+    bdd: *mut bex_bdd_t,
+    n: bex_nid_t,
+    out_vid: *mut bex_vid_t,
+    out_hi: *mut bex_nid_t,
+    out_lo: *mut bex_nid_t,
+) -> bool {
+    with_bdd_ref(bdd, ffi_bool_default(), |base| {
+        if out_vid.is_null() || out_hi.is_null() || out_lo.is_null() {
+            return false;
+        }
+        let nid = NID::_from_u64(n.nid);
+        if nid.is_const() {
+            return false;
+        }
+        let (v, hi, lo) = base.get_vhl(nid);
+        unsafe {
+            *out_vid = bex_vid_t { vid: v.var_ix() as u32 };
+            *out_hi = bex_nid_t { nid: hi._to_u64() };
+            *out_lo = bex_nid_t { nid: lo._to_u64() };
+        }
+        true
+    })
+}
+
+/// Write a GraphViz `.dot` representation of `n` to `path`.
+/// Returns `true` on success, `false` on null/invalid path or I/O error.
+#[no_mangle]
+pub extern "C" fn bex_bdd_save_dot(
+    bdd: *mut bex_bdd_t,
+    n: bex_nid_t,
+    path: *const std::ffi::c_char,
+) -> bool {
+    with_bdd_ref(bdd, ffi_bool_default(), |base| {
+        if path.is_null() {
+            return false;
+        }
+        let Ok(path_str) = (unsafe { std::ffi::CStr::from_ptr(path) }).to_str() else {
+            return false;
+        };
+        let mut s = String::new();
+        base.dot(NID::_from_u64(n.nid), &mut s);
+        std::fs::write(path_str, s.as_bytes()).is_ok()
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -393,5 +534,61 @@ mod tests {
         assert_eq!(bex_ast_len(std::ptr::null_mut()), 0);
         let solved = bex_swapsolve(std::ptr::null_mut(), std::ptr::null_mut(), bex_top());
         assert_eq!(solved.nid, O._to_u64());
+    }
+
+    #[test]
+    fn bdd_exists_forall_subst_satcount_and_vhl() {
+        let bdd = bex_bdd_new();
+        bex_bdd_set_direct_ite(bdd, true);
+        let v0 = bex_vid_t { vid: 0 };
+        let v1 = bex_vid_t { vid: 1 };
+        let v2 = bex_vid_t { vid: 2 };
+        let x0 = bex_ithvar(v0);
+        let x1 = bex_ithvar(v1);
+        let x2 = bex_ithvar(v2);
+
+        let f = bex_bdd_ite(bdd, x0, x1, x2);
+        assert_eq!(bex_bdd_exists(bdd, f, &v0, 1).nid, bex_bdd_or(bdd, x1, x2).nid);
+        assert_eq!(bex_bdd_forall(bdd, f, &v0, 1).nid, bex_bdd_and(bdd, x1, x2).nid);
+
+        let g = bex_bdd_and(bdd, x0, x1);
+        let g_sub = bex_bdd_subst(bdd, g, &v0, &x2, 1);
+        assert_eq!(g_sub.nid, bex_bdd_and(bdd, x2, x1).nid);
+
+        assert_eq!(bex_bdd_solution_count_for_vars(bdd, g, 3), 2);
+        assert_eq!(bex_bdd_solution_count_for_vars(bdd, bex_top(), 3), 8);
+        assert_eq!(bex_bdd_solution_count_for_vars(bdd, bex_bot(), 3), 0);
+
+        let mut out_v = bex_vid_t { vid: 99 };
+        let mut out_hi = bex_bot();
+        let mut out_lo = bex_bot();
+        assert!(bex_bdd_get_vhl(bdd, g, &mut out_v, &mut out_hi, &mut out_lo));
+        assert_eq!(out_v.vid, 1);
+        assert_eq!(out_hi.nid, x0.nid);
+        assert_eq!(out_lo.nid, bex_bot().nid);
+        assert!(!bex_bdd_get_vhl(bdd, bex_top(), &mut out_v, &mut out_hi, &mut out_lo));
+
+        let _ = bex_bdd_len(bdd);
+
+        bex_bdd_free(bdd);
+    }
+
+    #[test]
+    fn new_ffi_null_safety() {
+        let v0 = bex_vid_t { vid: 0 };
+        let x0 = bex_ithvar(v0);
+        assert_eq!(bex_bdd_exists(std::ptr::null_mut(), x0, &v0, 1).nid, O._to_u64());
+        assert_eq!(bex_bdd_forall(std::ptr::null_mut(), x0, &v0, 1).nid, O._to_u64());
+        assert_eq!(bex_bdd_subst(std::ptr::null_mut(), x0, &v0, &x0, 1).nid, O._to_u64());
+        assert_eq!(bex_bdd_solution_count_for_vars(std::ptr::null_mut(), x0, 4), 0);
+        assert_eq!(bex_bdd_len(std::ptr::null_mut()), 0);
+        assert!(!bex_bdd_get_vhl(
+            std::ptr::null_mut(),
+            x0,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        ));
+        assert!(!bex_bdd_save_dot(std::ptr::null_mut(), x0, std::ptr::null()));
     }
 }

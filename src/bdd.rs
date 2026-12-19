@@ -239,6 +239,68 @@ impl BddBase {
       counts.insert(nid, hi_count + lo_count);});
     counts[&n]}
 
+  /// Existentially quantify out all variables in `vars`: exists vars. n
+  /// `vars` can hold real and virtual variables.
+  pub fn exists(&mut self, n: NID, vars: &[VID]) -> NID {
+    if n.is_const() || vars.is_empty() { return n; }
+    let var_set: fxhash::FxHashSet<VID> = vars.iter().copied().collect();
+    // the bottom-most quantified variable, by depth order (works for Var and Vir).
+    // A node whose variable is below it cannot contain a quantified variable.
+    let bot = vars.iter().copied().reduce(crate::vid::botmost).unwrap();
+    let mut cache = fxhash::FxHashMap::default();
+    self.exists_aux(n, &var_set, bot, &mut cache) }
+
+  fn exists_aux(&mut self, n: NID, vars: &fxhash::FxHashSet<VID>, bot: VID,
+                cache: &mut fxhash::FxHashMap<NID, NID>) -> NID {
+    if n.is_const() { return n; }
+    let v = n.vid();
+    if v.is_below(&bot) { return n; }
+    if let Some(&r) = cache.get(&n) { return r; }
+    let (hi, lo) = self.tup(n);
+    let hi_q = self.exists_aux(hi, vars, bot, cache);
+    let lo_q = self.exists_aux(lo, vars, bot, cache);
+    let res = if vars.contains(&v) { self.or(hi_q, lo_q) }
+              else { self.ite(NID::from_vid(v), hi_q, lo_q) };
+    cache.insert(n, res);
+    res }
+
+  /// Universally quantify out all variables in `vars`: forall vars. n = !(exists vars. !n)
+  pub fn forall(&mut self, n: NID, vars: &[VID]) -> NID {
+    if n.is_const() || vars.is_empty() { return n; }
+    !self.exists(!n, vars) }
+
+  /// Count satisfying assignments of `n` over a domain of `num_vars` variables.
+  /// Handles both missing top variables and sparse variable subsets (e.g. even/odd
+  /// pre/post state variables), without shifting by variable index.
+  /// The count is exact. A count above `u64::MAX` gives `u64::MAX`.
+  /// If `num_vars` is smaller than the support of `n`, the count is rounded down.
+  pub fn sat_count_for_vars(&self, n: NID, num_vars: usize) -> u64 {
+    if n == O { return 0; }
+    // k = size of the support. Every count below is the probability times 2^k,
+    // so each value is an exact integer and (hi+lo)/2 never loses a bit.
+    let k = if n.is_const() { 0 } else { self.support(n).len() };
+    if k + 1 < 128 {
+      let mut cache = fxhash::FxHashMap::default();
+      let c: u128 = self.sat_cnt_aux(n, 1u128 << k, &mut cache);
+      scale_count(c, 128 - c.leading_zeros() as usize, k, num_vars, |c, sh| (c >> sh) as u64, |c| c as u64) }
+    else {
+      let mut cache = fxhash::FxHashMap::default();
+      let c: BigCount = self.sat_cnt_aux(n, BigCount::pow2(k), &mut cache);
+      let bits = c.bits();
+      scale_count(c, bits, k, num_vars, |c, sh| c.shr(sh).low_u64(), |c| c.low_u64()) }}
+
+  fn sat_cnt_aux<C: SatCount>(&self, n: NID, full: C, cache: &mut fxhash::FxHashMap<NID, C>) -> C {
+    if n == O { return C::zero(); }
+    if n == I { return full; }
+    if n.is_inv() { let c = self.sat_cnt_aux(!n, full.clone(), cache); return full.sub(&c); }
+    if let Some(c) = cache.get(&n) { return c.clone(); }
+    let (hi, lo) = self.tup(n);
+    let ch = self.sat_cnt_aux(hi, full.clone(), cache);
+    let cl = self.sat_cnt_aux(lo, full, cache);
+    let c = ch.add(&cl).half();
+    cache.insert(n, c.clone());
+    c }
+
   /// return supports for all nids in the list and all their descendents.
   /// used in reorder_by_force()
   pub fn all_supports(&self, nids:&[NID])->HashMap<NID,HashSet<VID>> {
@@ -518,3 +580,88 @@ impl Base for BddBase {
 
 include!("test-bdd.rs");
 include!("bdd/bdd-json.rs");
+
+/// exact counter used by `BddBase::sat_count_for_vars`.
+trait SatCount: Clone {
+  fn zero()->Self;
+  fn add(&self, o:&Self)->Self;
+  fn sub(&self, o:&Self)->Self;
+  fn half(&self)->Self; }
+
+impl SatCount for u128 {
+  fn zero()->Self { 0 }
+  fn add(&self, o:&Self)->Self { self + o }
+  fn sub(&self, o:&Self)->Self { self - o }
+  fn half(&self)->Self { self >> 1 }}
+
+/// little-endian unsigned big integer for counts with more than 126 support variables.
+#[derive(Clone, Debug, PartialEq)]
+struct BigCount(Vec<u64>);
+
+impl BigCount {
+  fn pow2(k:usize)->Self { let mut v = vec![0u64; k/64 + 1]; v[k/64] = 1 << (k%64); BigCount(v) }
+  fn bits(&self)->usize {
+    for i in (0..self.0.len()).rev() {
+      if self.0[i] != 0 { return i*64 + 64 - self.0[i].leading_zeros() as usize }}
+    0 }
+  fn low_u64(&self)->u64 { self.0.first().copied().unwrap_or(0) }
+  fn shr(&self, sh:usize)->Self {
+    let (w, b) = (sh/64, sh%64);
+    let n = self.0.len();
+    let mut v = vec![0u64; n];
+    for i in w..n {
+      let mut x = self.0[i] >> b;
+      if b > 0 && i+1 < n { x |= self.0[i+1] << (64-b) }
+      v[i-w] = x }
+    BigCount(v) }}
+
+impl SatCount for BigCount {
+  fn zero()->Self { BigCount(vec![]) }
+  fn add(&self, o:&Self)->Self {
+    let n = self.0.len().max(o.0.len());
+    let mut v = Vec::with_capacity(n+1); let mut carry = false;
+    for i in 0..n {
+      let (a, b) = (self.0.get(i).copied().unwrap_or(0), o.0.get(i).copied().unwrap_or(0));
+      let (s1, c1) = a.overflowing_add(b);
+      let (s2, c2) = s1.overflowing_add(carry as u64);
+      v.push(s2); carry = c1 || c2 }
+    if carry { v.push(1) }
+    BigCount(v) }
+  /// caller makes sure that self >= o
+  fn sub(&self, o:&Self)->Self {
+    let mut v = Vec::with_capacity(self.0.len()); let mut borrow = false;
+    for i in 0..self.0.len() {
+      let (a, b) = (self.0[i], o.0.get(i).copied().unwrap_or(0));
+      let (d1, b1) = a.overflowing_sub(b);
+      let (d2, b2) = d1.overflowing_sub(borrow as u64);
+      v.push(d2); borrow = b1 || b2 }
+    debug_assert!(!borrow, "BigCount::sub underflow");
+    BigCount(v) }
+  fn half(&self)->Self { self.shr(1) }}
+
+/// convert an exact count `c` (with `bits` significant bits) over `k` variables
+/// to a count over `num_vars` variables, saturated to u64.
+fn scale_count<C>(c:C, bits:usize, k:usize, num_vars:usize,
+                  shr:impl Fn(C,usize)->u64, low:impl Fn(C)->u64)->u64 {
+  if bits == 0 { return 0 }
+  if num_vars >= k {
+    let sh = num_vars - k;
+    if bits + sh > 64 { u64::MAX } else { low(c) << sh }}
+  else {
+    let sh = k - num_vars;
+    if bits > 64 + sh { u64::MAX } else { shr(c, sh) }}}
+
+#[cfg(test)]
+mod sat_count_tests {
+  use super::*;
+  #[test] fn big_count_ops() {
+    let a = BigCount::pow2(130);
+    assert_eq!(a.bits(), 131);
+    let one = BigCount::pow2(0);
+    let b = a.sub(&one); // 2^130 - 1
+    assert_eq!(b.bits(), 130);
+    assert_eq!(b.low_u64(), u64::MAX);
+    assert_eq!(b.add(&one), a);
+    assert_eq!(a.half().bits(), 130);
+    assert_eq!(a.shr(130).low_u64(), 1);
+    assert_eq!(b.shr(70).low_u64(), (1u64 << 60) - 1); }}

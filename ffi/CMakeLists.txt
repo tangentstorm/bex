@@ -6,7 +6,7 @@ include(FetchContent)
 FetchContent_Declare(
   corrosion
   GIT_REPOSITORY https://github.com/corrosion-rs/corrosion.git
-  GIT_TAG v0.5.0)
+  GIT_TAG v0.5.2)
 FetchContent_MakeAvailable(corrosion)
 
 set(BEX_CARGO_PROFILE "release" CACHE STRING "Sets the build profile used for Rust dependencies (`dev`, `release`, or `release-with-debug`)")
