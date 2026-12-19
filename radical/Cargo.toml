@@ -5,3 +5,7 @@ edition = "2024"
 license = "MIT"
 repository = "https://github.com/tangentstorm/bex"
 description = "Pure Rust CDCL SAT solver inspired by CaDiCaL"
+
+[features]
+# Enable slow, exhaustive tests (run with `cargo test -p radical --features slowtests`).
+slowtests = []

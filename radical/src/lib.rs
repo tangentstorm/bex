@@ -2639,16 +2639,37 @@ impl Solver {
     /// Write all clauses in DIMACS CNF format to the given writer.
     /// Note: PB and quad-PB constraints are not included (DIMACS only supports CNF).
     ///
-    /// If the solver is permanently inconsistent (`ok == false`), an empty
-    /// clause is written as well. The contradiction can live only in `ok`
-    /// (a rejected contradictory unit or empty clause is never stored),
-    /// so without it the export could be satisfiable.
+    /// Some permanent CNF facts are not in clause storage, so they are
+    /// written too:
+    /// - an empty clause if the solver is permanently inconsistent
+    ///   (`ok == false`): a rejected contradictory unit or empty clause
+    ///   is never stored;
+    /// - each level-0 assignment as a unit clause: `simplify` deletes the
+    ///   clauses that hold such a fact, and learnt units are not stored;
+    /// - the saved clauses of variables eliminated by BVE.
+    ///
+    /// All of these follow from the formula, so the export has the same
+    /// models as the solver's CNF part.
     pub fn dump_dimacs(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
         let num_stored = self.clause_meta.iter().filter(|m| !m.deleted).count();
-        let num_clauses = num_stored + usize::from(!self.ok);
+        // Level-0 part of the trail (a kept model or frames sit above it).
+        let level0 = &self.trail[..self.trail_lim.first().copied().unwrap_or(self.trail.len())];
+        let num_elim: usize = self.elim_stack.iter().map(|(_, cls)| cls.len()).sum();
+        let num_clauses = num_stored + level0.len() + num_elim + usize::from(!self.ok);
         writeln!(w, "p cnf {} {}", self.num_vars, num_clauses)?;
         if !self.ok {
             writeln!(w, "0")?;
+        }
+        for entry in level0 {
+            writeln!(w, "{} 0", entry.lit)?;
+        }
+        for (_, cls) in &self.elim_stack {
+            for c in cls {
+                for &lit in c {
+                    write!(w, "{} ", lit)?;
+                }
+                writeln!(w, "0")?;
+            }
         }
         for m in &self.clause_meta {
             if m.deleted {
@@ -3894,10 +3915,14 @@ impl Solver {
                     && cur_level - bt_level <= 2
                     && learnt_clause.len() > 1;
                 if use_chrono {
-                    // Backtrack to current_level - 1 (chronological)
+                    // Backtrack to current_level - 1 (chronological).
                     self.backtrack(cur_level - 1);
-                    // Add clause but DON'T enqueue — it's not unit at this level
-                    self.add_learnt_clause_no_enqueue(learnt_clause);
+                    // The clause is unit here: the asserting literal (index
+                    // 0) was at the conflict level and is now unassigned,
+                    // and every other literal is false at or below
+                    // `bt_level` <= cur_level - 1. Enqueue it; without
+                    // this, search repeats the same conflict.
+                    self.add_learnt_clause(learnt_clause);
                 } else {
                     self.backtrack(bt_level);
                     self.add_learnt_clause(learnt_clause);
@@ -5539,7 +5564,7 @@ impl Solver {
     }
 
     /// Add a learnt clause WITHOUT enqueueing the asserting literal.
-    /// Used for chronological backtracking where the clause isn't unit.
+    /// Used for assumption-frame nogoods, which are not unit in general.
     fn add_learnt_clause_no_enqueue(&mut self, lits: Vec<Lit>) {
         self.add_learnt_clause_inner(lits, false);
     }
@@ -7012,6 +7037,8 @@ mod tests {
         );
     }
 
+    /// Exhaustive (about 30 s): run with `--features slowtests`.
+    #[cfg(feature = "slowtests")]
     #[test]
     fn xor_quad_pb_bisect_lag() {
         // Binary search: add XOR constraints one lag at a time to find which breaks.
@@ -8505,7 +8532,6 @@ mod tests {
         s.add_clause([-1]);
         assert_eq!(s.solve(), Some(false));
         let (text, mut p) = dimacs_round_trip(&s);
-        assert!(text.starts_with("p cnf 1 2\n"), "{text}");
         assert_eq!(p.solve(), Some(false), "{text}");
     }
 
@@ -8559,6 +8585,155 @@ mod tests {
                 if expect {
                     assert!(!text.lines().any(|l| l.trim() == "0"), "round {round}: empty clause in SAT export");
                 }
+            }
+        }
+    }
+
+    // ---- PR #40 review round 7: regression tests ------------------------
+
+    /// Clauses of a DIMACS text (header and comments skipped).
+    fn dimacs_clauses(text: &str) -> Vec<Vec<i32>> {
+        let mut out = Vec::new();
+        let mut cur = Vec::new();
+        for line in text.lines() {
+            let line = line.trim();
+            if line.is_empty() || line.starts_with('c') || line.starts_with('p') {
+                continue;
+            }
+            for tok in line.split_whitespace() {
+                let l: i32 = tok.parse().unwrap();
+                if l == 0 {
+                    out.push(std::mem::take(&mut cur));
+                } else {
+                    cur.push(l);
+                }
+            }
+        }
+        out
+    }
+
+    /// The header clause count matches the clauses written.
+    fn dimacs_header_ok(text: &str) -> bool {
+        let head = text.lines().next().unwrap_or("");
+        let n: usize = head.split_whitespace().nth(3).unwrap().parse().unwrap();
+        n == dimacs_clauses(text).len()
+    }
+
+    // Round 7, finding 3: level-0 facts and BVE-saved clauses are part
+    // of the DIMACS export.
+
+    #[test]
+    fn dimacs_export_keeps_unit_deleted_by_simplify() {
+        let mut s = Solver::new();
+        s.add_clause([1]);
+        s.simplify();
+        let (text, mut p) = dimacs_round_trip(&s);
+        assert!(dimacs_header_ok(&text), "{text}");
+        p.add_clause([-1]);
+        assert_eq!(p.solve(), Some(false), "{text}");
+    }
+
+    #[test]
+    fn dimacs_export_keeps_propagated_fact() {
+        let mut s = Solver::new();
+        s.add_clause([1]);
+        s.add_clause([-1, 2]);
+        s.add_clause([2, 3]);
+        s.simplify(); // all three clauses are satisfied at level 0
+        let (text, mut p) = dimacs_round_trip(&s);
+        p.add_clause([-2]);
+        assert_eq!(p.solve(), Some(false), "{text}");
+    }
+
+    #[test]
+    fn dimacs_export_is_equivalent_after_simplify_bve_and_solve() {
+        // The export must have exactly the models of the original CNF.
+        let mut st = 7007u64;
+        for round in 0..300 {
+            let n = 5;
+            let m = 2 + (lcg(&mut st) % 10) as usize;
+            let mut cls = random_cnf(&mut st, n, m);
+            for _ in 0..(lcg(&mut st) % 3) {
+                let v = 1 + (lcg(&mut st) % n as u64) as i32;
+                cls.push(vec![if lcg(&mut st) & 1 == 1 { v } else { -v }]);
+            }
+            for mode in 0..4 {
+                let mut s = Solver::new();
+                for c in &cls {
+                    s.add_clause(c.iter().copied());
+                }
+                s.ensure_var(n);
+                match mode {
+                    0 => {
+                        s.solve();
+                    }
+                    1 => {
+                        s.simplify();
+                    }
+                    2 => {
+                        s.preprocess_bve();
+                    }
+                    _ => {
+                        s.solve();
+                        s.simplify();
+                        s.preprocess_scc_equivalences();
+                        s.preprocess_bve();
+                    }
+                }
+                let mut out: Vec<u8> = Vec::new();
+                s.dump_dimacs(&mut out).unwrap();
+                let text = String::from_utf8(out).unwrap();
+                assert!(dimacs_header_ok(&text), "round {round} mode {mode}: {text}");
+                let exp = dimacs_clauses(&text);
+                for b in 0u32..(1 << n) {
+                    assert_eq!(
+                        clauses_hold(&exp, b),
+                        clauses_hold(&cls, b),
+                        "round {round} mode {mode} bits {b:05b}: {cls:?}\n{text}"
+                    );
+                }
+            }
+        }
+    }
+
+    // Round 7, finding 2: after a chronological backtrack the learnt
+    // clause is unit, so its asserting literal is enqueued.
+
+    #[test]
+    fn chrono_backtrack_enqueues_asserting_literal() {
+        let mut s = Solver::new();
+        s.config.chrono_bt = true;
+        s.add_clause([-1, -2, 3]);
+        s.add_clause([-1, -2, -3]);
+        s.set_var_activity(1, 3.0);
+        s.set_var_activity(2, 2.0);
+        s.set_var_activity(3, 1.0);
+        s.set_conflict_limit(20);
+        assert_eq!(s.solve(), Some(true));
+        assert!(s.conflicts <= 2, "conflicts: {}", s.conflicts);
+        assert!(!(s.value(1) == Some(true) && s.value(2) == Some(true)));
+    }
+
+    #[test]
+    fn chrono_backtrack_random_results_are_valid() {
+        let mut st = 1212u64;
+        for round in 0..300 {
+            let n = 7;
+            let m = 10 + (lcg(&mut st) % 20) as usize;
+            let cls = random_cnf(&mut st, n, m);
+            let expect = brute_sat(n, &cls);
+            let mut s = Solver::new();
+            s.config.chrono_bt = true;
+            for c in &cls {
+                s.add_clause(c.iter().copied());
+            }
+            s.ensure_var(n);
+            for v in 1..=n as i32 {
+                s.set_var_activity(v, (lcg(&mut st) % 100) as f64);
+            }
+            assert_eq!(s.solve(), Some(expect), "round {round}: {cls:?}");
+            if expect {
+                assert!(model_satisfies(&s, &cls), "round {round}: bad model");
             }
         }
     }

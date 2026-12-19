@@ -58,7 +58,7 @@ path = "examples/solve/bench-small.rs"
 [features]
 default = ["sql"]
 sql = []
-slowtests = []
+slowtests = ["radical/slowtests"]
 # Enable causal profiling via the `coz` crate. See src/coz_profile.rs
 # and doc/coz-profiling.md for usage. Linux-only; 2-5x slowdown while
 # profiling. Off by default.
