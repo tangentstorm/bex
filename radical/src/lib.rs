@@ -2384,6 +2384,19 @@ impl Solver {
 
         if let Some(conflict_reason) = self.propagate() {
             let nogood = self.analyze_assumptions(conflict_reason);
+            // Fall-back nogood, used only if the analysis reached no
+            // decision: the negation of every active decision (this frame
+            // and all parent frames). The conflict follows from those, so
+            // the clause is valid. The newest frame alone is not enough.
+            let all_decisions: Vec<Lit> = if nogood.is_empty() {
+                self.trail
+                    .iter()
+                    .filter(|e| e.level > 0 && matches!(e.reason, Reason::Decision))
+                    .map(|e| -e.lit)
+                    .collect()
+            } else {
+                Vec::new()
+            };
             // Backtrack to the caller's level (not 0). This preserves
             // parent frames' propagation state.
             self.backtrack(parent_level);
@@ -2396,12 +2409,10 @@ impl Solver {
                 }
             }
             if filtered.is_empty() {
-                // Fall-back: use the frame itself as the nogood.
-                for &lit in lits {
-                    if self.lit_value(lit) != LBool::False {
-                        filtered.push(-lit);
-                    }
-                }
+                // No decision is needed for the conflict only if it comes
+                // from level-0 facts alone; then `all_decisions` is empty
+                // too and the formula is UNSAT (`ok = false` below).
+                filtered = all_decisions;
             }
 
             self.last_nogood_len = filtered.len();
@@ -4607,6 +4618,16 @@ impl Solver {
                     seen[vb] = true;
                     out.push(negate(t.lit_b));
                 }
+            } else if (va == pv) != (vb == pv) {
+                // The term of the propagated variable: its partner was
+                // true before `pv` (a false partner is handled above).
+                // The propagation needs it (e.g. a = 1 forces b = 0 when
+                // the term a*b may not be true), so it is in the reason.
+                let (plit, pvar, pval) = if va == pv { (t.lit_b, vb, ab) } else { (t.lit_a, va, aa) };
+                if pval != LBool::Undef && !seen[pvar] && self.level[pvar] > 0 {
+                    seen[pvar] = true;
+                    out.push(negate(plit));
+                }
             }
         }
         // Clear seen flags
@@ -4627,11 +4648,10 @@ impl Solver {
     /// antecedent and accumulates ALL decision-level lits it reaches.
     /// The result is a sound, globally-valid clause.
     ///
-    /// Only walks through Reason::Clause / Reason::Pb / Reason::QuadPb.
-    /// Opaque reasons (Xor, PbSetEq, Spectral, Mdd) are treated as
-    /// leaves: the current literal is added directly to the clause.
-    /// That's a sound over-approximation — produces a larger clause
-    /// but never an incorrect one.
+    /// Walks through every reason kind (native ones via
+    /// `native_reason_false_lits`). A conflict from a native
+    /// constraint is explained the same way, so it reaches the
+    /// decisions of all frames, not only the newest one.
     fn analyze_assumptions(&mut self, conflict_reason: Reason) -> Vec<Lit> {
         self.analyze_seen.resize(self.num_vars, false);
         self.analyze_seen.fill(false);
@@ -4677,7 +4697,13 @@ impl Solver {
                     // Decision (assumption) literal — conflict leaf.
                     learnt.push(lit);
                 }
-                r @ (Reason::Clause(_) | Reason::Pb(_) | Reason::QuadPb(_)) => {
+                r @ (Reason::Clause(_)
+                | Reason::Pb(_)
+                | Reason::QuadPb(_)
+                | Reason::Xor(_)
+                | Reason::PbSetEq(_)
+                | Reason::Mdd
+                | Reason::Spectral) => {
                     // Note: we deliberately do NOT bump `used` here.
                     // `analyze_assumptions` is the sync-mode path and
                     // reduce_db rarely fires there, so the bump is
@@ -4685,11 +4711,6 @@ impl Solver {
                     // The CDCL `analyze` path does bump it — that's
                     // where clause-DB management has real leverage.
                     self.collect_reason_lits_into(r, lit, &mut worklist);
-                }
-                _ => {
-                    // Opaque reason: over-approximate by treating `lit`
-                    // as a leaf.  Sound but coarser.
-                    learnt.push(lit);
                 }
             }
         }
@@ -4781,6 +4802,63 @@ impl Solver {
                     }
                 }
                 self.analyze_reason_buf = buf;
+            }
+            Reason::Xor(_) | Reason::PbSetEq(_) | Reason::Mdd | Reason::Spectral => {
+                let pv = if propagated_false_lit == 0 {
+                    usize::MAX
+                } else {
+                    var_of(propagated_false_lit)
+                };
+                self.native_reason_false_lits(reason, pv, out);
+            }
+            Reason::Decision => {}
+        }
+    }
+
+    /// Reason of a native (non-clause) propagator as false literals:
+    /// the assigned variables of the constraint, in their false form.
+    /// For a propagation (`pv` = the propagated variable) only variables
+    /// assigned before `pv` on the trail count, and `pv` itself does not:
+    /// the propagator saw only those. For a conflict pass `usize::MAX`.
+    /// Over-approximate but sound.
+    fn native_reason_false_lits(&self, reason: Reason, pv: usize, out: &mut Vec<Lit>) {
+        let pv_pos = if pv < self.num_vars {
+            self.trail_pos[pv]
+        } else {
+            usize::MAX
+        };
+        let push_var = |v: usize, out: &mut Vec<Lit>| {
+            if v == pv || self.assigns[v] == LBool::Undef || self.trail_pos[v] >= pv_pos {
+                return;
+            }
+            let lit_v = (v + 1) as Lit;
+            out.push(if self.assigns[v] == LBool::True { -lit_v } else { lit_v });
+        };
+        match reason {
+            Reason::Xor(xi) => {
+                for &v in &self.xor_constraints[xi as usize].vars {
+                    push_var(v, out);
+                }
+            }
+            Reason::PbSetEq(pi) => {
+                for &l in &self.pb_set_eq_constraints[pi as usize].lits {
+                    push_var(var_of(l), out);
+                }
+            }
+            Reason::Mdd => {
+                if let Some(ref mdd) = self.mdd {
+                    for level in 0..mdd.depth {
+                        push_var(mdd.level_x_var[level], out);
+                        push_var(mdd.level_y_var[level], out);
+                    }
+                }
+            }
+            Reason::Spectral => {
+                if let Some(ref spec) = self.spectral {
+                    for v in 0..spec.num_seq_vars.min(self.num_vars) {
+                        push_var(v, out);
+                    }
+                }
             }
             _ => {}
         }
@@ -4988,12 +5066,18 @@ impl Solver {
                     self.analyze_reason_buf = buf;
                 }
                 Reason::Spectral => {
-                    // Spectral reason: all assigned sequence variables contributed
-                    // to the DFT violation. Return them all as the reason.
+                    // Spectral reason: the assigned sequence variables. For a
+                    // propagation (p != 0) only those assigned before the
+                    // propagated variable, as for XOR and MDD.
                     let mut buf = std::mem::take(&mut self.analyze_reason_buf);
                     buf.clear();
+                    let pv = if p != 0 { var_of(p) } else { usize::MAX };
+                    let pv_pos = if pv < self.num_vars { self.trail_pos[pv] } else { usize::MAX };
                     if let Some(ref spec) = self.spectral {
                         for v in 0..spec.num_seq_vars {
+                            if p != 0 && v != pv && self.trail_pos[v] >= pv_pos {
+                                continue;
+                            }
                             if spec.assigned[v] {
                                 let lit_v = (v + 1) as Lit;
                                 let neg_lit = if spec.values[v] > 0 { -lit_v } else { lit_v };
@@ -5244,10 +5328,15 @@ impl Solver {
                     }
                 }
                 Reason::Spectral => {
-                    // Spectral reason: all assigned sequence vars
+                    // Same reason set as in `analyze`: sequence vars
+                    // assigned before `cur`.
+                    let cur_pos = self.trail_pos[cur];
                     if let Some(ref spec) = self.spectral {
                         for v in 0..spec.num_seq_vars {
                             if !spec.assigned[v] {
+                                continue;
+                            }
+                            if v != cur && self.trail_pos[v] >= cur_pos {
                                 continue;
                             }
                             if v == cur || self.minimize_visited[v] {
@@ -8173,5 +8262,220 @@ mod tests {
         s.restore_checkpoint(cp);
         assert_eq!(s.solve_with_assumptions(&[1, 2]), Some(true));
         assert_eq!(s.solve_with_assumptions(&[-1, -2]), Some(false));
+    }
+
+    // ---- PR #40 review round 5: regression tests ------------------------
+
+    fn bit(bits: u32, v: i32) -> bool {
+        (bits >> (v.unsigned_abs() - 1)) & 1 == 1
+    }
+
+    fn lit_true(bits: u32, l: i32) -> bool {
+        bit(bits, l) == (l > 0)
+    }
+
+    // Round 5, finding 1: a native-constraint conflict during a frame
+    // push must reach the decisions of the parent frames.
+
+    #[test]
+    fn xor_conflict_in_frame_includes_parent_decision() {
+        let mut s = Solver::new();
+        s.add_xor(&[1, 2, 3], false);
+        assert_eq!(s.push_assume_frame(&[1]), Some(true));
+        assert_eq!(s.push_assume_frame(&[2, 3]), Some(false));
+        let learnt = s.take_last_learnt_clause().expect("a clause is learnt");
+        assert!(learnt.contains(&-1), "parent decision missing: {learnt:?}");
+        s.pop_assume_frame();
+        assert_eq!(s.solve_with_assumptions(&[-1, 2, 3]), Some(true));
+    }
+
+    #[test]
+    fn pb_set_eq_conflict_in_frame_includes_parent_decision() {
+        let mut s = Solver::new();
+        s.add_pb_set_eq(&[1, 2, 3], &[2]);
+        assert_eq!(s.push_assume_frame(&[1]), Some(true));
+        assert_eq!(s.push_assume_frame(&[2, 3]), Some(false));
+        s.pop_assume_frame();
+        assert_eq!(s.solve_with_assumptions(&[-1, 2, 3]), Some(true));
+    }
+
+    #[test]
+    fn mdd_conflict_in_frame_includes_parent_decision() {
+        // x1 = 0 goes to node 2 (all accepted); x1 = 1 goes to node 3,
+        // where x3 and y4 may not both be 1. The parent frame [1] forces
+        // nothing, so the conflict comes from propagation of [3, 4].
+        let nodes = [
+            [0; 4],
+            [2, 3, 2, 3],
+            [MDD_LEAF_T; 4],
+            [MDD_LEAF_T, MDD_LEAF_T, MDD_LEAF_T, 0],
+        ];
+        let mut s = Solver::new();
+        s.add_mdd_constraint(&nodes, 1, 2, &[1, 3], &[2, 4]);
+        assert_eq!(s.push_assume_frame(&[1]), Some(true));
+        assert_eq!(s.value(3), None);
+        assert_eq!(s.value(4), None);
+        assert_eq!(s.push_assume_frame(&[3, 4]), Some(false));
+        let learnt = s.take_last_learnt_clause().expect("a clause is learnt");
+        assert!(learnt.contains(&-1), "parent decision missing: {learnt:?}");
+        s.pop_assume_frame();
+        assert_eq!(s.solve_with_assumptions(&[-1, 3, 4]), Some(true));
+    }
+
+    #[test]
+    fn random_frames_with_native_constraints_learn_only_valid_clauses() {
+        let mut st = 31337u64;
+        for round in 0..300 {
+            let n = 6;
+            let m = (lcg(&mut st) % 6) as usize;
+            let cls = if m == 0 { Vec::new() } else { random_cnf(&mut st, n, m) };
+            // One XOR over 3 distinct vars and one set-PB over 3 lits.
+            let pick3 = |st: &mut u64| {
+                let mut v: Vec<i32> = Vec::new();
+                while v.len() < 3 {
+                    let x = 1 + (lcg(st) % n as u64) as i32;
+                    if !v.contains(&x) {
+                        v.push(x);
+                    }
+                }
+                v
+            };
+            let xv = pick3(&mut st);
+            let parity = lcg(&mut st) & 1 == 1;
+            let pl: Vec<i32> = pick3(&mut st)
+                .into_iter()
+                .map(|v| if lcg(&mut st) & 1 == 1 { v } else { -v })
+                .collect();
+            let counts: Vec<u32> = (0..=3u32).filter(|_| lcg(&mut st).is_multiple_of(2)).collect();
+            let counts = if counts.is_empty() { vec![1] } else { counts };
+            let holds = |b: u32, extra: &[i32]| {
+                clauses_hold(&cls, b)
+                    && xv.iter().filter(|&&v| bit(b, v)).count() % 2 == parity as usize
+                    && counts.contains(&(pl.iter().filter(|&&l| lit_true(b, l)).count() as u32))
+                    && extra.iter().all(|&l| lit_true(b, l))
+            };
+            let sat_with = |extra: &[i32]| (0u32..(1 << n)).any(|b| holds(b, extra));
+            let mut s = Solver::new();
+            for c in &cls {
+                s.add_clause(c.iter().copied());
+            }
+            s.ensure_var(n);
+            s.add_xor(&xv, parity);
+            s.add_pb_set_eq(&pl, &counts);
+            let mut stack: Vec<Vec<i32>> = Vec::new();
+            for _step in 0..12 {
+                if !stack.is_empty() && lcg(&mut st).is_multiple_of(3) {
+                    s.pop_assume_frame();
+                    stack.pop();
+                    continue;
+                }
+                let k = 1 + (lcg(&mut st) % 2) as usize;
+                let frame: Vec<i32> = (0..k)
+                    .map(|_| {
+                        let v = 1 + (lcg(&mut st) % n as u64) as i32;
+                        if lcg(&mut st) & 1 == 1 { v } else { -v }
+                    })
+                    .collect();
+                let all: Vec<i32> = stack.iter().flatten().chain(frame.iter()).copied().collect();
+                match s.push_assume_frame(&frame) {
+                    Some(true) => stack.push(frame),
+                    Some(false) => assert!(!sat_with(&all), "round {round}: refused but SAT {all:?}"),
+                    None => unreachable!(),
+                }
+            }
+            while !stack.is_empty() {
+                s.pop_assume_frame();
+                stack.pop();
+            }
+            for _q in 0..6 {
+                let k = (lcg(&mut st) % 4) as usize;
+                let assume: Vec<i32> = (0..k)
+                    .map(|_| {
+                        let v = 1 + (lcg(&mut st) % n as u64) as i32;
+                        if lcg(&mut st) & 1 == 1 { v } else { -v }
+                    })
+                    .collect();
+                assert_eq!(
+                    s.solve_with_assumptions(&assume),
+                    Some(sat_with(&assume)),
+                    "round {round}: {cls:?} xor {xv:?}={parity} set {pl:?} in {counts:?} assume {assume:?}"
+                );
+            }
+        }
+    }
+
+    // Round 5, finding 2: the quad PB reason of a propagation holds the
+    // true partner of the propagated variable.
+
+    #[test]
+    fn quad_pb_upper_reason_includes_true_partner() {
+        let mut s = Solver::new();
+        s.add_quad_pb_eq(&[1], &[2], &[1], 0); // not (1 and 2)
+        s.add_clause([2, -3, 4]);
+        s.add_clause([2, -3, -4]);
+        assert_eq!(s.propagate_only(&[1, 3]), Some(false));
+        let learnt = s.take_last_learnt_clause().expect("a clause is learnt");
+        assert!(learnt.contains(&-1), "partner missing: {learnt:?}");
+        assert_eq!(s.solve_with_assumptions(&[-1, 2, 3]), Some(true));
+    }
+
+    #[test]
+    fn random_quad_pb_learn_only_valid_clauses() {
+        let mut st = 2718u64;
+        for round in 0..300 {
+            let n = 5;
+            let nt = 1 + (lcg(&mut st) % 3) as usize;
+            let rl = |st: &mut u64| {
+                let v = 1 + (lcg(st) % n as u64) as i32;
+                if lcg(st) & 1 == 1 { v } else { -v }
+            };
+            let mut la: Vec<i32> = Vec::new();
+            let mut lb: Vec<i32> = Vec::new();
+            let mut co: Vec<u32> = Vec::new();
+            for _ in 0..nt {
+                let a = rl(&mut st);
+                let mut b = rl(&mut st);
+                while b.abs() == a.abs() {
+                    b = rl(&mut st);
+                }
+                la.push(a);
+                lb.push(b);
+                co.push(1 + (lcg(&mut st) % 3) as u32);
+            }
+            let total: u32 = co.iter().sum();
+            let target = (lcg(&mut st) % (total as u64 + 1)) as u32;
+            let m = (lcg(&mut st) % 5) as usize;
+            let cls = if m == 0 { Vec::new() } else { random_cnf(&mut st, n, m) };
+            let holds = |b: u32, extra: &[i32]| {
+                let sum: u32 = (0..nt)
+                    .filter(|&i| lit_true(b, la[i]) && lit_true(b, lb[i]))
+                    .map(|i| co[i])
+                    .sum();
+                sum == target && clauses_hold(&cls, b) && extra.iter().all(|&l| lit_true(b, l))
+            };
+            let sat_with = |extra: &[i32]| (0u32..(1 << n)).any(|b| holds(b, extra));
+            let mut s = Solver::new();
+            for c in &cls {
+                s.add_clause(c.iter().copied());
+            }
+            s.ensure_var(n);
+            s.add_quad_pb_eq(&la, &lb, &co, target);
+            for _q in 0..8 {
+                let k = (lcg(&mut st) % 4) as usize;
+                let assume: Vec<i32> = (0..k).map(|_| rl(&mut st)).collect();
+                let expect = sat_with(&assume);
+                if lcg(&mut st) & 1 == 1 {
+                    if s.propagate_only(&assume) == Some(false) {
+                        assert!(!expect, "round {round}: propagate_only refused SAT {assume:?}");
+                    }
+                } else {
+                    assert_eq!(
+                        s.solve_with_assumptions(&assume),
+                        Some(expect),
+                        "round {round}: {la:?}*{lb:?} {co:?}={target} {cls:?} assume {assume:?}"
+                    );
+                }
+            }
+        }
     }
 }
