@@ -44,7 +44,7 @@ enum LBool {
 #[derive(Clone, Copy, Debug)]
 struct ClauseMeta {
     start: u32, // index into clause_lits
-    len: u16,
+    len: u32, // u16 truncated clauses of 65536+ literals
     learnt: bool,
     lbd: u8,
     deleted: bool,
@@ -63,7 +63,7 @@ struct ClauseMeta {
 struct PbConstraint {
     lits: Vec<Lit>,
     coeffs: Vec<u32>,
-    bound: u32,
+    bound: u64, // u64: add_pb_eq's at-most side can need sum(coeffs) - target
 }
 
 /// A "sum is in a set" constraint: `#{i : lit_i true} ∈ V` where `V` is a
@@ -189,13 +189,29 @@ static QPB_STATE_TABLE: [u8; 36] = [
     0, 0, 0, 2,
 ];
 
+/// Opaque state from `Solver::save_checkpoint`, for `restore_checkpoint`.
+#[derive(Clone, Copy, Debug)]
+pub struct Checkpoint {
+    n_clauses: usize,
+    n_lits: usize,
+    n_pbs: usize,
+    n_quad_pbs: usize,
+    n_xors: usize,
+    n_pbseq: usize,
+    /// Trail length at level 0 when the checkpoint was taken.
+    root_trail: usize,
+    /// Propagation head at the checkpoint, at most `root_trail`.
+    prop_head: usize,
+    ok: bool,
+}
+
 #[derive(Clone, Copy, Debug)]
 struct QuadPbTerm {
     lit_a: Lit,
     lit_b: Lit,
-    coeff: u16,
-    var_a: u16,    // cached var_of(lit_a) as u16
-    var_b: u16,    // cached var_of(lit_b) as u16
+    coeff: u32,    // full width: a u16 here turned 65536 into 0
+    var_a: u32,    // cached var_of(lit_a); u16 aliased vars past 65536
+    var_b: u32,    // cached var_of(lit_b)
     state: u8,     // 0=DEAD, 1=MAYBE, 2=TRUE
     tv_offset: u8, // precomputed: (if lit_a < 0 { 2 } else { 0 }) + (if lit_b < 0 { 1 } else { 0 })
 }
@@ -249,7 +265,7 @@ struct QuadPbConstraint {
     num_terms: u32,
     /// Branchless counter array indexed by state: sums[0]=dead(unused), sums[1]=maybe, sums[2]=true.
     /// Replaces separate sum_true/sum_maybe fields for branch-free updates.
-    sums: [i32; 3],
+    sums: [i64; 3], // i64: a sum of u32 coefficients can pass i32::MAX
     /// When true, sums[] and term states are stale (need recomputation before use).
     stale: bool,
 }
@@ -782,7 +798,7 @@ pub struct Solver {
     // Quadratic PB constraints
     quad_pb_constraints: Vec<QuadPbConstraint>,
     quad_pb_var_watches: Vec<Vec<u32>>, // quad_pb_var_watches[var] = list of constraint indices
-    quad_pb_var_terms: Vec<Vec<(u32, u16, bool)>>, // (constraint_idx, term_idx, is_var_a)
+    quad_pb_var_terms: Vec<Vec<(u32, u32, bool)>>, // (constraint_idx, term_idx, is_var_a)
     // Reusable scratch buffer for quad PB explanation building (on-demand during analysis)
     quad_pb_seen_buf: Vec<bool>,
 
@@ -982,10 +998,25 @@ impl Solver {
     }
 
     /// Add a clause. Literals are signed integers (DIMACS convention).
+    /// Permanent constraints are root facts. A previous `solve` keeps its
+    /// model (decision levels > 0) for `value()`, and assumption frames add
+    /// levels too. Checking a new permanent constraint against such
+    /// assignments would treat them as root facts: a clause false under the
+    /// old model would set `ok = false` for good. So every permanent
+    /// builder first backtracks to level 0. This drops the retained model
+    /// and any open assumption frames. Use `add_clause_deferred` to add a
+    /// clause inside a frame without that.
+    fn backtrack_for_permanent_add(&mut self) {
+        if self.decision_level() > 0 {
+            self.backtrack(0);
+        }
+    }
+
     pub fn add_clause(&mut self, lits: impl IntoIterator<Item = i32>) {
         if !self.ok {
             return;
         }
+        self.backtrack_for_permanent_add();
         let lits: Vec<Lit> = lits.into_iter().collect();
 
         // Ensure all variables exist
@@ -1014,7 +1045,7 @@ impl Solver {
                         self.clause_lits.extend_from_slice(&lits);
                         self.clause_meta.push(ClauseMeta {
                             start,
-                            len: lits.len() as u16,
+                            len: lits.len() as u32,
                             learnt: false,
                             lbd: 0,
                             deleted: false,
@@ -1063,7 +1094,7 @@ impl Solver {
                     self.clause_lits.extend_from_slice(&lits);
                     self.clause_meta.push(ClauseMeta {
                         start,
-                        len: lits.len() as u16,
+                        len: lits.len() as u32,
                         learnt: false,
                         lbd: 0,
                         deleted: false,
@@ -1092,7 +1123,7 @@ impl Solver {
                 self.clause_lits.extend_from_slice(&lits);
                 self.clause_meta.push(ClauseMeta {
                     start,
-                    len: lits.len() as u16,
+                    len: lits.len() as u32,
                     learnt: false,
                     lbd: 0,
                     deleted: false,
@@ -1171,7 +1202,7 @@ impl Solver {
         self.clause_lits.extend_from_slice(&order);
         self.clause_meta.push(ClauseMeta {
             start,
-            len: order.len() as u16,
+            len: order.len() as u32,
             learnt: true,
             lbd: 0,
             deleted: false,
@@ -1182,9 +1213,14 @@ impl Solver {
     /// Add a pseudo-boolean "at least" constraint: sum(coeffs[i] * lits[i]) >= bound.
     /// All coefficients must be positive. Literals use DIMACS convention.
     pub fn add_pb_atleast(&mut self, lits: &[i32], coeffs: &[u32], bound: u32) {
+        self.add_pb_atleast_wide(lits, coeffs, bound as u64);
+    }
+
+    fn add_pb_atleast_wide(&mut self, lits: &[i32], coeffs: &[u32], bound: u64) {
         if !self.ok {
             return;
         }
+        self.backtrack_for_permanent_add();
         assert_eq!(lits.len(), coeffs.len());
 
         // Ensure all variables exist
@@ -1215,13 +1251,14 @@ impl Solver {
     /// Add a pseudo-boolean equality: sum(coeffs[i] * lits[i]) = target.
     /// Encoded as two PB constraints: >= target AND sum(coeffs[i] * ¬lits[i]) >= sum(coeffs) - target.
     pub fn add_pb_eq(&mut self, lits: &[i32], coeffs: &[u32], target: u32) {
-        let total: u32 = coeffs.iter().sum();
+        // u64: a u32 sum overflowed (panic in debug, wrong bound in release).
+        let total: u64 = coeffs.iter().map(|&c| c as u64).sum();
         // At least target
         self.add_pb_atleast(lits, coeffs, target);
         // At most target: negate all literals, bound = total - target
-        if total >= target {
+        if total >= target as u64 {
             let neg_lits: Vec<i32> = lits.iter().map(|&l| -l).collect();
-            self.add_pb_atleast(&neg_lits, coeffs, total - target);
+            self.add_pb_atleast_wide(&neg_lits, coeffs, total - target as u64);
         }
     }
 
@@ -1236,6 +1273,7 @@ impl Solver {
         if !self.ok {
             return;
         }
+        self.backtrack_for_permanent_add();
         if values.is_empty() {
             self.ok = false;
             return;
@@ -1374,6 +1412,7 @@ impl Solver {
         if !self.ok {
             return;
         }
+        self.backtrack_for_permanent_add();
         assert_eq!(lits_a.len(), lits_b.len());
         assert_eq!(lits_a.len(), coeffs.len());
 
@@ -1402,8 +1441,8 @@ impl Solver {
             if self.quad_pb_var_watches[vb].last() != Some(&qi) {
                 self.quad_pb_var_watches[vb].push(qi);
             }
-            self.quad_pb_var_terms[va].push((qi, i as u16, true));
-            self.quad_pb_var_terms[vb].push((qi, i as u16, false));
+            self.quad_pb_var_terms[va].push((qi, i as u32, true));
+            self.quad_pb_var_terms[vb].push((qi, i as u32, false));
         }
 
         let terms: Vec<QuadPbTerm> = (0..lits_a.len())
@@ -1411,9 +1450,9 @@ impl Solver {
                 QuadPbTerm {
                     lit_a: lits_a[i],
                     lit_b: lits_b[i],
-                    coeff: coeffs[i] as u16,
-                    var_a: var_of(lits_a[i]) as u16,
-                    var_b: var_of(lits_b[i]) as u16,
+                    coeff: coeffs[i],
+                    var_a: var_of(lits_a[i]) as u32,
+                    var_b: var_of(lits_b[i]) as u32,
                     state: 1, // MAYBE
                     tv_offset: (if lits_a[i] < 0 { 2u8 } else { 0 })
                         + (if lits_b[i] < 0 { 1 } else { 0 }),
@@ -1424,7 +1463,7 @@ impl Solver {
             target,
             target_hi: target,
             num_terms: terms.len() as u32,
-            sums: [0, coeffs.iter().sum::<u32>() as i32, 0],
+            sums: [0, coeffs.iter().map(|&c| c as i64).sum::<i64>(), 0],
             terms,
             stale: true, // must recompute: some vars may already be assigned
         });
@@ -1453,6 +1492,7 @@ impl Solver {
             self.add_quad_pb_eq(lits_a, lits_b, coeffs, target_lo);
             return;
         }
+        self.backtrack_for_permanent_add();
         assert_eq!(lits_a.len(), lits_b.len());
         assert_eq!(lits_a.len(), coeffs.len());
 
@@ -1486,17 +1526,17 @@ impl Solver {
             if self.quad_pb_var_watches[vb].last() != Some(&qi) {
                 self.quad_pb_var_watches[vb].push(qi);
             }
-            self.quad_pb_var_terms[va].push((qi, i as u16, true));
-            self.quad_pb_var_terms[vb].push((qi, i as u16, false));
+            self.quad_pb_var_terms[va].push((qi, i as u32, true));
+            self.quad_pb_var_terms[vb].push((qi, i as u32, false));
         }
 
         let terms: Vec<QuadPbTerm> = (0..lits_a.len())
             .map(|i| QuadPbTerm {
                 lit_a: lits_a[i],
                 lit_b: lits_b[i],
-                coeff: coeffs[i] as u16,
-                var_a: var_of(lits_a[i]) as u16,
-                var_b: var_of(lits_b[i]) as u16,
+                coeff: coeffs[i],
+                var_a: var_of(lits_a[i]) as u32,
+                var_b: var_of(lits_b[i]) as u32,
                 state: 1,
                 tv_offset: (if lits_a[i] < 0 { 2u8 } else { 0 })
                     + (if lits_b[i] < 0 { 1 } else { 0 }),
@@ -1506,7 +1546,7 @@ impl Solver {
             target: target_lo,
             target_hi,
             num_terms: terms.len() as u32,
-            sums: [0, coeffs.iter().sum::<u32>() as i32, 0],
+            sums: [0, coeffs.iter().map(|&c| c as i64).sum::<i64>(), 0],
             terms,
             stale: true,
         });
@@ -1524,6 +1564,7 @@ impl Solver {
         if !self.ok {
             return;
         }
+        self.backtrack_for_permanent_add();
         let mut vars: Vec<usize> = Vec::with_capacity(vars_1based.len());
         for &v in vars_1based {
             let uv = v.unsigned_abs() as usize;
@@ -1605,6 +1646,7 @@ impl Solver {
     ) {
         assert_eq!(level_x_vars_1based.len(), depth);
         assert_eq!(level_y_vars_1based.len(), depth);
+        self.backtrack_for_permanent_add();
 
         // Ensure all variables exist
         for &v in level_x_vars_1based {
@@ -2356,13 +2398,13 @@ impl Solver {
             if qc.stale {
                 continue;
             } // stale will be recomputed
-            let mut expected_sums = [0i32, 0, 0];
+            let mut expected_sums = [0i64, 0, 0];
             for ti in 0..qc.num_terms as usize {
                 let t = &qc.terms[ti];
                 let aa = self.assigns[t.var_a()];
                 let ab = self.assigns[t.var_b()];
                 let expected_state = t.compute_state(aa, ab);
-                expected_sums[expected_state as usize] += t.coeff as i32;
+                expected_sums[expected_state as usize] += t.coeff as i64;
                 if t.state != expected_state {
                     if bad == 0 {
                         eprintln!(
@@ -2480,10 +2522,20 @@ impl Solver {
     }
 
     /// Write all clauses in DIMACS CNF format to the given writer.
-    /// Note: PB and quad-PB constraints are not included (DIMACS only supports CNF).
+    /// Note: PB, quad-PB, PbSetEq, XOR, MDD and spectral constraints are not
+    /// included (DIMACS only supports CNF). A root contradiction is written
+    /// as the empty clause.
     pub fn dump_dimacs(&self, w: &mut impl std::io::Write) -> std::io::Result<()> {
-        let num_clauses = self.clause_meta.iter().filter(|m| !m.deleted).count();
+        // A root contradiction (`ok == false`) is often not stored as a
+        // clause (a unit that clashes with a root fact, an empty clause, a
+        // PB/XOR conflict). Write it as the empty clause so the dump stays
+        // UNSAT when read back.
+        let num_clauses = self.clause_meta.iter().filter(|m| !m.deleted).count()
+            + usize::from(!self.ok);
         writeln!(w, "p cnf {} {}", self.num_vars, num_clauses)?;
+        if !self.ok {
+            writeln!(w, "0")?;
+        }
         for m in &self.clause_meta {
             if m.deleted {
                 continue;
@@ -2510,6 +2562,7 @@ impl Solver {
         if !self.ok {
             return;
         }
+        self.backtrack_for_permanent_add();
         for &lit in units {
             self.ensure_var(lit.unsigned_abs() as usize);
             let val = self.lit_value(lit);
@@ -2977,7 +3030,7 @@ impl Solver {
                     self.clause_lits.extend_from_slice(resolvent);
                     self.clause_meta.push(ClauseMeta {
                         start,
-                        len: resolvent.len() as u16,
+                        len: resolvent.len() as u32,
                         learnt: false,
                         lbd: 0,
                         deleted: false,
@@ -3084,7 +3137,7 @@ impl Solver {
                 self.ok = false;
                 return;
             }
-            self.clause_meta[ci].len = new_len as u16;
+            self.clause_meta[ci].len = new_len as u32;
         }
     }
 
@@ -3140,7 +3193,7 @@ impl Solver {
             let ci = self.clause_meta.len() as u32;
             self.clause_meta.push(ClauseMeta {
                 start,
-                len: clause.len() as u16,
+                len: clause.len() as u32,
                 learnt: true,
                 lbd,
                 deleted: false,
@@ -3173,7 +3226,7 @@ impl Solver {
         for (i, &s) in term_state.iter().enumerate() {
             qc.terms[i].state = s;
         }
-        qc.sums = [0, sum_maybe, sum_true];
+        qc.sums = [0, sum_maybe as i64, sum_true as i64];
         qc.stale = false;
     }
 
@@ -3193,26 +3246,38 @@ impl Solver {
         (t.var_a(), t.var_b(), t.neg_a(), t.neg_b())
     }
 
-    /// Save a checkpoint of the constraint database sizes.
-    /// After calling this, new clauses/PBs/quad PBs/XORs/PbSetEq can be added
-    /// and later undone with `restore_checkpoint`. Cheap: just records 7 integers.
-    pub fn save_checkpoint(&self) -> (usize, usize, usize, usize, usize, usize, usize) {
-        (
-            self.clause_meta.len(),
-            self.clause_lits.len(),
-            self.pb_constraints.len(),
-            self.num_vars,
-            self.quad_pb_constraints.len(),
-            self.xor_constraints.len(),
-            self.pb_set_eq_constraints.len(),
-        )
+    /// Save a checkpoint of the constraint database sizes and the root
+    /// (level 0) trail. After calling this, new clauses/PBs/quad PBs/XORs/
+    /// PbSetEq can be added and later undone with `restore_checkpoint`.
+    /// Cheap: just records a few integers.
+    pub fn save_checkpoint(&self) -> Checkpoint {
+        let root_trail = self.trail_lim.first().copied().unwrap_or(self.trail.len());
+        Checkpoint {
+            n_clauses: self.clause_meta.len(),
+            n_lits: self.clause_lits.len(),
+            n_pbs: self.pb_constraints.len(),
+            n_quad_pbs: self.quad_pb_constraints.len(),
+            n_xors: self.xor_constraints.len(),
+            n_pbseq: self.pb_set_eq_constraints.len(),
+            root_trail,
+            prop_head: self.prop_head.min(root_trail),
+            ok: self.ok,
+        }
     }
 
     /// Restore the solver to a previous checkpoint, removing all clauses/PBs/quad PBs/XORs/PbSetEq
-    /// added after the checkpoint. Backtracks, then truncates and rebuilds watches.
-    pub fn restore_checkpoint(&mut self, cp: (usize, usize, usize, usize, usize, usize, usize)) {
-        let (n_clauses, n_lits, n_pbs, _n_vars, n_quad_pbs, n_xors, n_pbseq) = cp;
+    /// added after the checkpoint. Backtracks to level 0, then also undoes
+    /// the root assignments made after the checkpoint: their reasons may be
+    /// constraints that this call removes. Then truncates and rebuilds watches.
+    pub fn restore_checkpoint(&mut self, cp: Checkpoint) {
+        let Checkpoint { n_clauses, n_lits, n_pbs, n_quad_pbs, n_xors, n_pbseq, .. } = cp;
         self.backtrack(0);
+        // Must run before the constraint vectors are cut: undo_trail reads
+        // the quad PB watches of each unassigned variable.
+        if self.trail.len() > cp.root_trail {
+            self.undo_trail(0, cp.root_trail);
+        }
+        self.prop_head = self.prop_head.min(cp.prop_head);
 
         // Mark post-checkpoint clauses as deleted
         for i in n_clauses..self.clause_meta.len() {
@@ -3275,7 +3340,8 @@ impl Solver {
         self.conflicts = 0;
         self.restart_limit = 100;
         self.luby_index = 0;
-        self.ok = true;
+        // A solver that was already UNSAT at the checkpoint stays UNSAT.
+        self.ok = cp.ok;
     }
 
     /// Delete all learnt clauses, backtrack, and rebuild watches.
@@ -3304,18 +3370,21 @@ impl Solver {
             let start = cm.start as usize;
             let l0 = self.clause_lits[start];
             let l1 = self.clause_lits[start + 1];
+            // Watch lists are keyed by the negated literal, as in
+            // add_clause: the list for `-l` is visited when `l` goes false.
             if cm.len == 2 && self.config.bin_watch_fastpath {
-                self.bin_watches[lit_index(l0)].push((l1, ci as u32));
-                self.bin_watches[lit_index(l1)].push((l0, ci as u32));
+                self.bin_watches[lit_index(negate(l0))].push((l1, ci as u32));
+                self.bin_watches[lit_index(negate(l1))].push((l0, ci as u32));
             } else {
-                self.watches[lit_index(l0)].push((ci as u32, l1));
-                self.watches[lit_index(l1)].push((ci as u32, l0));
+                self.watches[lit_index(negate(l0))].push((ci as u32, l1));
+                self.watches[lit_index(negate(l1))].push((ci as u32, l0));
             }
         }
         self.conflicts = 0;
         self.restart_limit = 100;
         self.luby_index = 0;
-        self.ok = true;
+        // `ok` is left as it is: learnt clauses are implied by the others,
+        // so a root contradiction stays a contradiction without them.
     }
 
     /// Full reset to base state: unassign all variables, clear trail, reset conflicts.
@@ -3459,7 +3528,7 @@ impl Solver {
                     self.clause_lits.extend_from_slice(&short_lits);
                     self.clause_meta.push(ClauseMeta {
                         start: new_start,
-                        len: short_lits.len() as u16,
+                        len: short_lits.len() as u32,
                         learnt: true,
                         lbd,
                         deleted: false,
@@ -3819,7 +3888,7 @@ impl Solver {
                         }
                         self.clause_meta.push(ClauseMeta {
                             start: cs as u32,
-                            len: cn as u16,
+                            len: cn as u32,
                             learnt: true,
                             deleted: false,
                             lbd: cn.min(255) as u8,
@@ -4099,7 +4168,7 @@ impl Solver {
             return;
         }
 
-        let c = qc.terms[ti].coeff as i32;
+        let c = qc.terms[ti].coeff as i64;
         // Branchless: decrement old bucket, increment new bucket.
         // sums[0] (dead) is unused but absorbs index 0 writes harmlessly.
         qc.sums[old_state as usize] -= c;
@@ -4113,13 +4182,13 @@ impl Solver {
     fn recompute_quad_pb(&mut self, qi: u32) {
         let qi = qi as usize;
         let nt = self.quad_pb_constraints[qi].num_terms as usize;
-        let mut sums = [0i32, 0, 0];
+        let mut sums = [0i64, 0, 0];
         for ti in 0..nt {
             let t = &self.quad_pb_constraints[qi].terms[ti];
             let aa = self.assigns[t.var_a()];
             let ab = self.assigns[t.var_b()];
             let new_state = t.compute_state(aa, ab);
-            sums[new_state as usize] += t.coeff as i32;
+            sums[new_state as usize] += t.coeff as i64;
             self.quad_pb_constraints[qi].terms[ti].state = new_state;
         }
         self.quad_pb_constraints[qi].sums = sums;
@@ -4147,8 +4216,8 @@ impl Solver {
         let n = qc.num_terms as usize;
         let target_lo = qc.target as i64;
         let target_hi = qc.target_hi as i64;
-        let sum_true = qc.sums[2] as i64;
-        let sum_maybe = qc.sums[1] as i64;
+        let sum_true = qc.sums[2];
+        let sum_maybe = qc.sums[1];
 
         if sum_true + sum_maybe < target_lo || sum_true > target_hi {
             return Some(Reason::QuadPb(qi)); // conflict
@@ -4956,8 +5025,16 @@ impl Solver {
         if self.decision_level() <= level {
             return;
         }
+        let target = self.trail_lim[level as usize];
+        self.undo_trail(level, target);
+    }
 
-        while self.trail.len() > self.trail_lim[level as usize] {
+    /// Unassign trail entries until the trail has `target` entries, then
+    /// cut the decision levels to `level`. `backtrack` uses it with the
+    /// start of level `level + 1`; `restore_checkpoint` uses it at level 0
+    /// to remove root assignments made after the checkpoint.
+    fn undo_trail(&mut self, level: u32, target: usize) {
+        while self.trail.len() > target {
             let entry = self.trail.pop().unwrap();
             let v = var_of(entry.lit);
             self.phase[v] = entry.lit > 0;
@@ -5019,7 +5096,7 @@ impl Solver {
         // batch-reset all quad PB constraints (all vars Undef → all terms MAYBE).
         if level == 0 && self.skip_backtrack_quad_pb && !self.quad_pb_constraints.is_empty() {
             for qc in &mut self.quad_pb_constraints {
-                let total: i32 = qc.terms.iter().map(|t| t.coeff as i32).sum();
+                let total: i64 = qc.terms.iter().map(|t| t.coeff as i64).sum();
                 qc.sums = [0, total, 0];
                 for t in qc.terms.iter_mut() {
                     t.state = 1;
@@ -5055,7 +5132,7 @@ impl Solver {
         self.clause_lits.extend_from_slice(&lits);
         self.clause_meta.push(ClauseMeta {
             start,
-            len: lits.len() as u16,
+            len: lits.len() as u32,
             learnt: true,
             lbd: lbd as u8,
             deleted: false,

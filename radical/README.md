@@ -77,6 +77,11 @@ Spectral constraints are attached directly to the `Solver`'s
 `SpectralConstraint` field after construction; see `src/sat_z_middle.rs`
 in the turyn repo for a worked example.
 
+Every permanent constraint builder (`add_clause`, `add_pb_*`, `add_quad_*`,
+`add_xor`, `add_mdd_constraint`, `add_unit_clauses_batch`) first backtracks
+to decision level 0. This drops the model kept from the last `solve` and
+any open assumption frames. Inside a frame, use `add_clause_deferred`.
+
 Incremental use is supported via assumption frames
 (`push_assume_frame` / `pop_assume_frame`), `set_conflict_limit`, and
 `take_last_learnt_clause` for extracting the final nogood on UNSAT.
@@ -111,8 +116,9 @@ radical/
 |   |-- lib.rs    # the solver (core CDCL + all propagators)
 |   `-- main.rs   # DIMACS CLI front-end
 `-- tests/
-    |-- api.rs    # library API tests (README examples, DIMACS round trip)
-    `-- cli.rs    # CLI output and exit codes
+    |-- api.rs     # library API tests (README examples, DIMACS round trip)
+    |-- cli.rs     # CLI output and exit codes
+    `-- regress.rs # regression tests for fixes made after the extraction
 ```
 
 ## Tests

@@ -11,6 +11,20 @@ Bex is a rust crate for working with binary expressions.
   `radical::try_parse_dimacs` returns an error for a bad literal, and the CLI
   uses it, so a malformed file gives exit code 1 instead of a panic.
   Run `cargo test -p radical`; add `--features slowtests` for the slow sweep.
+  Fixes over the turyn copy (each with a test in `radical/tests/regress.rs`):
+  - Every permanent constraint builder backtracks to level 0 first, so a
+    model kept from an earlier `solve` is no longer taken as root facts.
+    This also drops open assumption frames (use `add_clause_deferred` there).
+  - `save_checkpoint` returns an opaque `Checkpoint` (it was a 7-tuple).
+    `restore_checkpoint` now also undoes root assignments made after the
+    checkpoint and restores the `ok` flag.
+  - Clause lengths, quadratic PB coefficients, variable and term indices
+    are no longer cut to `u16`; quadratic PB sums are `i64`; `add_pb_eq`
+    no longer overflows a `u32` coefficient sum.
+  - `dump_dimacs` writes an empty clause for a solver that is UNSAT at the
+    root, so the dump reads back as UNSAT.
+  - `clear_learnt_clauses` rebuilds watches on the right literal and keeps
+    a root contradiction.
 
 - **ZDD (Zero-suppressed Decision Diagram) module.** New `src/zdd.rs` adds
   `ZddBase`, implementing both a family-of-sets API and the `Base` trait
