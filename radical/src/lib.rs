@@ -2857,8 +2857,7 @@ impl Solver {
         // substituted variable, `value()` must report it, and `repr` is
         // not transitively closed (w -> v may point at a v that was itself
         // substituted). Two binary clauses per equivalence fix all three.
-        for w in 0..n {
-            let r = repr[w];
+        for (w, &r) in repr.iter().enumerate() {
             let wl = (w + 1) as i32;
             if r != wl {
                 self.add_clause([-wl, r]);
@@ -2942,8 +2941,8 @@ impl Solver {
             }
         }
         if let Some(ref spec) = self.spectral {
-            for v in 0..spec.num_seq_vars.min(num_vars) {
-                skip_var[v] = true;
+            for skip in skip_var.iter_mut().take(spec.num_seq_vars) {
+                *skip = true;
             }
         }
         // A variable already eliminated must not be eliminated again.
