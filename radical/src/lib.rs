@@ -747,6 +747,25 @@ impl Default for SolverConfig {
     }
 }
 
+/// A saved state of the solver, from `Solver::save_checkpoint`.
+/// Pass it to `Solver::restore_checkpoint` to remove what was added since.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Checkpoint {
+    n_clauses: usize,
+    n_lits: usize,
+    n_pbs: usize,
+    n_quad_pbs: usize,
+    n_xors: usize,
+    n_pbseq: usize,
+    /// Length of the level-0 part of the trail.
+    trail0: usize,
+    /// Propagation head inside the level-0 trail.
+    prop0: usize,
+    /// `Solver::ok` at the checkpoint.
+    ok: bool,
+    rewrite_epoch: u64,
+}
+
 /// CDCL SAT Solver.
 #[derive(Clone)]
 pub struct Solver {
@@ -876,6 +895,10 @@ pub struct Solver {
     /// removed. `extend_model` replays it in reverse after a SAT solve,
     /// so `value()` gives a model of the original formula.
     elim_stack: Vec<(usize, Vec<Vec<Lit>>)>,
+    /// Counts in-place rewrites of the clause database (`simplify`, SCC,
+    /// BVE). `restore_checkpoint` cannot undo them, so it refuses a
+    /// checkpoint taken before one.
+    rewrite_epoch: u64,
     /// When true, skip quad PB incremental updates during backtrack.
     /// Used when the caller will reset quad PB state externally.
     pub skip_backtrack_quad_pb: bool,
@@ -969,6 +992,7 @@ impl Solver {
             ok: true,
             model_live: false,
             elim_stack: Vec::new(),
+            rewrite_epoch: 0,
             skip_backtrack_quad_pb: false,
             mdd: None,
             spectral: None,
@@ -2034,6 +2058,14 @@ impl Solver {
             }
         }
 
+        // Propagate pending level-0 units before the assumptions, so that
+        // their consequences are level-0 facts and not level-1 facts that
+        // a failed assumption level would undo.
+        if self.propagate().is_some() {
+            self.ok = false;
+            return Some(false);
+        }
+
         let assumption_level: u32 = if assumptions.is_empty() { 0 } else { 1 };
 
         // Assert assumptions at decision level 1
@@ -2244,6 +2276,13 @@ impl Solver {
             return Some(true);
         }
 
+        // Allocate every variable of the frame first. The conflict path
+        // below reads all literals of the frame, also the ones after the
+        // literal that failed.
+        for &lit in lits {
+            self.ensure_var(lit.unsigned_abs() as usize);
+        }
+
         // Pre-size reusable buffers (mirrors propagate_only).
         if self.quad_pb_seen_buf.len() < self.num_vars {
             self.quad_pb_seen_buf.resize(self.num_vars, false);
@@ -2270,33 +2309,46 @@ impl Solver {
         self.new_decision_level();
 
         for &lit in lits {
-            self.ensure_var(lit.unsigned_abs() as usize);
             match self.lit_value(lit) {
                 LBool::True => {}
                 LBool::False => {
-                    // Immediate conflict on assumption push. Build a
-                    // minimal nogood from the frame itself and install
-                    // it if ≥ 2 lits. Units are skipped here to avoid
-                    // blowing away parent frames (they're rare in the
-                    // sync walker's 4-lits-per-frame use case).
+                    // Immediate conflict on assumption push: `lit` is
+                    // already false. It can be false because of parent
+                    // frames, so a nogood made from this frame alone is
+                    // not valid. Explain why `lit` is false (a cut of the
+                    // implication graph, over all levels) and learn
+                    // (cut OR -lit). That clause follows from the formula.
+                    let mut nogood = self.explain_false_lit(lit);
+                    nogood.push(-lit);
                     self.backtrack(parent_level);
-                    let mut filtered: Vec<Lit> = Vec::with_capacity(lits.len());
-                    for &l in lits {
-                        if self.lit_value(l) != LBool::True {
-                            filtered.push(-l);
+                    // `-lit` comes first: it is true at the parent level,
+                    // so it is a valid watch.
+                    nogood.reverse();
+                    let mut seen_lits: Vec<Lit> = Vec::with_capacity(nogood.len());
+                    let mut tautology = false;
+                    for &l in &nogood {
+                        if seen_lits.contains(&-l) {
+                            tautology = true;
+                            break;
+                        }
+                        if !seen_lits.contains(&l) {
+                            seen_lits.push(l);
                         }
                     }
-                    self.last_nogood_len = filtered.len();
                     self.last_full_nogood_len = lits.len();
-                    self.last_learnt_clause = if filtered.is_empty() {
-                        None
+                    if tautology {
+                        // The frame contradicts a decision (this frame or
+                        // a parent). Nothing new to learn.
+                        self.last_nogood_len = 0;
+                        self.last_learnt_clause = None;
                     } else {
-                        Some(filtered.clone())
-                    };
-                    if filtered.is_empty() {
-                        self.ok = false;
-                    } else if filtered.len() >= 2 {
-                        self.add_learnt_clause_no_enqueue(filtered);
+                        self.last_nogood_len = seen_lits.len();
+                        self.last_learnt_clause = Some(seen_lits.clone());
+                        // A unit here is `-lit` with `lit` false at level
+                        // 0: already a fact, so it is not added again.
+                        if seen_lits.len() >= 2 {
+                            self.add_learnt_clause_no_enqueue(seen_lits);
+                        }
                     }
                     return Some(false);
                 }
@@ -2817,6 +2869,7 @@ impl Solver {
                     // Substitute
                     self.clause_lits[i] = if lit > 0 { r } else { -r };
                     changed = true;
+                    self.rewrite_epoch += 1;
                 }
             }
             if !changed {
@@ -3111,6 +3164,7 @@ impl Solver {
                 }
             }
             self.elim_stack.push((v, saved));
+            self.rewrite_epoch += 1;
             for &ci in &pos_valid {
                 self.clause_meta[ci as usize].deleted = true;
             }
@@ -3267,6 +3321,7 @@ impl Solver {
             }
             if satisfied {
                 self.clause_meta[ci].deleted = true;
+                self.rewrite_epoch += 1;
                 continue;
             }
 
@@ -3282,6 +3337,9 @@ impl Solver {
             if new_len == 0 {
                 self.ok = false;
                 return;
+            }
+            if new_len < len {
+                self.rewrite_epoch += 1;
             }
             self.clause_meta[ci].len = new_len as u32;
         }
@@ -3393,26 +3451,65 @@ impl Solver {
         (t.var_a(), t.var_b(), t.neg_a(), t.neg_b())
     }
 
-    /// Save a checkpoint of the constraint database sizes.
+    /// Save a checkpoint of the constraint database and the level-0 trail.
     /// After calling this, new clauses/PBs/quad PBs/XORs/PbSetEq can be added
-    /// and later undone with `restore_checkpoint`. Cheap: just records 7 integers.
-    pub fn save_checkpoint(&self) -> (usize, usize, usize, usize, usize, usize, usize) {
-        (
-            self.clause_meta.len(),
-            self.clause_lits.len(),
-            self.pb_constraints.len(),
-            self.num_vars,
-            self.quad_pb_constraints.len(),
-            self.xor_constraints.len(),
-            self.pb_set_eq_constraints.len(),
-        )
+    /// and later undone with `restore_checkpoint`. Cheap: records a few integers.
+    pub fn save_checkpoint(&self) -> Checkpoint {
+        // The level-0 part of the trail. Above level 0 (a kept model or
+        // assumption frames), level 0 was fully propagated before the
+        // first decision.
+        let (trail0, prop0) = match self.trail_lim.first() {
+            Some(&t) => (t, t),
+            None => (self.trail.len(), self.prop_head),
+        };
+        Checkpoint {
+            n_clauses: self.clause_meta.len(),
+            n_lits: self.clause_lits.len(),
+            n_pbs: self.pb_constraints.len(),
+            n_quad_pbs: self.quad_pb_constraints.len(),
+            n_xors: self.xor_constraints.len(),
+            n_pbseq: self.pb_set_eq_constraints.len(),
+            trail0,
+            prop0,
+            ok: self.ok,
+            rewrite_epoch: self.rewrite_epoch,
+        }
     }
 
     /// Restore the solver to a previous checkpoint, removing all clauses/PBs/quad PBs/XORs/PbSetEq
-    /// added after the checkpoint. Backtracks, then truncates and rebuilds watches.
-    pub fn restore_checkpoint(&mut self, cp: (usize, usize, usize, usize, usize, usize, usize)) {
-        let (n_clauses, n_lits, n_pbs, _n_vars, n_quad_pbs, n_xors, n_pbseq) = cp;
+    /// added after the checkpoint. Level-0 assignments made after the
+    /// checkpoint are removed too: the constraints that forced them may be
+    /// gone. Backtracks, then truncates and rebuilds watches.
+    ///
+    /// Panics if `simplify`, SCC or BVE rewrote the clause database after
+    /// the checkpoint: those in-place rewrites can not be undone.
+    pub fn restore_checkpoint(&mut self, cp: Checkpoint) {
+        assert!(
+            cp.rewrite_epoch == self.rewrite_epoch,
+            "restore_checkpoint: simplify, SCC or BVE ran after this checkpoint; \
+             their clause rewrites can not be undone"
+        );
+        let Checkpoint {
+            n_clauses,
+            n_lits,
+            n_pbs,
+            n_quad_pbs,
+            n_xors,
+            n_pbseq,
+            trail0,
+            prop0,
+            ok,
+            rewrite_epoch: _,
+        } = cp;
         self.backtrack(0);
+        // Undo level-0 assignments made after the checkpoint. A temporary
+        // decision level that starts at `trail0` lets `backtrack` undo
+        // them with all of its side effects (spectral, MDD, quad PB, XOR).
+        if self.trail.len() > trail0 {
+            self.trail_lim.push(trail0);
+            self.backtrack(0);
+        }
+        self.prop_head = self.prop_head.min(prop0);
 
         // Mark post-checkpoint clauses as deleted
         for i in n_clauses..self.clause_meta.len() {
@@ -3475,7 +3572,7 @@ impl Solver {
         self.conflicts = 0;
         self.restart_limit = 100;
         self.luby_index = 0;
-        self.ok = true;
+        self.ok = ok;
     }
 
     /// Delete all learnt clauses, backtrack, and rebuild watches.
@@ -3515,7 +3612,10 @@ impl Solver {
         self.conflicts = 0;
         self.restart_limit = 100;
         self.luby_index = 0;
-        self.ok = true;
+        // `ok` is not reset: `ok == false` means the formula is UNSAT at
+        // level 0, and learnt clauses are implied by the formula, so
+        // removing them cannot make it SAT again. A contradictory unit
+        // is also never stored, so it could not be recovered here.
     }
 
     /// Full reset to base state: unassign all variables, clear trail, reset conflicts.
@@ -3705,6 +3805,13 @@ impl Solver {
             if let Some(conflict_reason) = self.propagate() {
                 // Conflict
                 self.conflicts += 1;
+                // A conflict at level 0 depends on no decision: the formula
+                // is UNSAT. Record it. The propagation queue is already
+                // used, so a later solve would not see this conflict again.
+                if self.decision_level() == 0 {
+                    self.ok = false;
+                    return Some(false);
+                }
                 // Check conflict limit
                 if self.conflict_limit > 0 && self.conflicts >= self.conflict_limit {
                     return None; // indeterminate — limit reached
@@ -4491,9 +4598,26 @@ impl Solver {
         self.quad_pb_seen_buf.resize(self.num_vars, false);
 
         let mut worklist: Vec<Lit> = Vec::new();
-        let mut learnt: Vec<Lit> = Vec::new();
-
         self.collect_reason_lits_into(conflict_reason, 0, &mut worklist);
+        self.analyze_worklist(worklist)
+    }
+
+    /// Explain why the assigned literal `lit` is false: return a set of
+    /// false literals (decisions, or literals with an opaque reason) such
+    /// that the formula implies (set OR -lit). Level-0 facts are left
+    /// out. If `lit` is false by a decision, the set holds `lit` itself.
+    fn explain_false_lit(&mut self, lit: Lit) -> Vec<Lit> {
+        debug_assert!(self.lit_value(lit) == LBool::False);
+        self.analyze_seen.resize(self.num_vars, false);
+        self.analyze_seen.fill(false);
+        self.quad_pb_seen_buf.resize(self.num_vars, false);
+        self.analyze_worklist(vec![lit])
+    }
+
+    /// Walk the implication graph from the false literals in `worklist`
+    /// down to decisions and opaque reasons. `analyze_seen` must be clear.
+    fn analyze_worklist(&mut self, mut worklist: Vec<Lit>) -> Vec<Lit> {
+        let mut learnt: Vec<Lit> = Vec::new();
 
         while let Some(lit) = worklist.pop() {
             let v = var_of(lit);
@@ -7469,5 +7593,264 @@ mod tests {
         assert_eq!(s.solve(), Some(true));
         assert_eq!(s.value(70000), Some(true));
         assert_eq!(s.value(70001), Some(true));
+    }
+
+    // ---- PR #40 review round 2: regression tests ------------------------
+
+    /// Random CNF: `m` clauses of 2 or 3 distinct variables over `n`.
+    fn random_cnf(st: &mut u64, n: usize, m: usize) -> Vec<Vec<i32>> {
+        let mut cls: Vec<Vec<i32>> = Vec::new();
+        for _ in 0..m {
+            let k = 2 + (lcg(st) % 2) as usize;
+            let mut c: Vec<i32> = Vec::new();
+            while c.len() < k {
+                let v = 1 + (lcg(st) % n as u64) as i32;
+                if c.iter().any(|&l| l.abs() == v) {
+                    continue;
+                }
+                c.push(if lcg(st) & 1 == 1 { v } else { -v });
+            }
+            cls.push(c);
+        }
+        cls
+    }
+
+    /// Brute force: is `clauses` AND (each literal of `assume`) SAT?
+    fn brute_sat_with(n: usize, clauses: &[Vec<i32>], assume: &[i32]) -> bool {
+        let mut all = clauses.to_vec();
+        for &a in assume {
+            all.push(vec![a]);
+        }
+        brute_sat(n, &all)
+    }
+
+    // Round 2, finding 1: a frame that conflicts with a parent frame must
+    // not learn a clause that excludes the frame on its own.
+
+    #[test]
+    fn frame_conflict_with_parent_decision_learns_no_false_clause() {
+        let mut s = Solver::new();
+        s.add_clause([1, 2]);
+        assert_eq!(s.push_assume_frame(&[1]), Some(true));
+        assert_eq!(s.push_assume_frame(&[-1, 2]), Some(false));
+        s.pop_assume_frame();
+        assert_eq!(s.current_decision_level(), 0);
+        assert_eq!(s.solve_with_assumptions(&[-1, 2]), Some(true));
+    }
+
+    #[test]
+    fn frame_conflict_with_parent_implication_learns_valid_clause() {
+        // 3 is false because of the parent frame [1], not by itself.
+        let mut s = Solver::new();
+        s.add_clause([-1, -3]);
+        s.add_clause([2, 4]);
+        assert_eq!(s.push_assume_frame(&[1]), Some(true));
+        assert_eq!(s.push_assume_frame(&[2, 3]), Some(false));
+        let learnt = s.take_last_learnt_clause().expect("a clause is learnt");
+        let mut sorted = learnt.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, vec![-3, -1]);
+        s.pop_assume_frame();
+        assert_eq!(s.solve_with_assumptions(&[2, 3]), Some(true));
+    }
+
+    #[test]
+    fn random_assume_frames_learn_only_valid_clauses() {
+        let mut st = 777u64;
+        for round in 0..300 {
+            let n = 6;
+            let m = 6 + (lcg(&mut st) % 10) as usize;
+            let cls = random_cnf(&mut st, n, m);
+            let mut s = Solver::new();
+            for c in &cls {
+                s.add_clause(c.iter().copied());
+            }
+            s.ensure_var(n);
+            let mut stack: Vec<Vec<i32>> = Vec::new();
+            for _step in 0..12 {
+                if !stack.is_empty() && lcg(&mut st).is_multiple_of(3) {
+                    s.pop_assume_frame();
+                    stack.pop();
+                    continue;
+                }
+                let k = 1 + (lcg(&mut st) % 3) as usize;
+                let frame: Vec<i32> = (0..k)
+                    .map(|_| {
+                        let v = 1 + (lcg(&mut st) % n as u64) as i32;
+                        if lcg(&mut st) & 1 == 1 { v } else { -v }
+                    })
+                    .collect();
+                let all: Vec<i32> = stack.iter().flatten().chain(frame.iter()).copied().collect();
+                match s.push_assume_frame(&frame) {
+                    Some(true) => stack.push(frame),
+                    Some(false) => {
+                        assert!(
+                            !brute_sat_with(n, &cls, &all),
+                            "round {round}: frame refused but SAT: {cls:?} {all:?}"
+                        );
+                    }
+                    None => unreachable!(),
+                }
+            }
+            while !stack.is_empty() {
+                s.pop_assume_frame();
+                stack.pop();
+            }
+            for _q in 0..8 {
+                let k = (lcg(&mut st) % 4) as usize;
+                let assume: Vec<i32> = (0..k)
+                    .map(|_| {
+                        let v = 1 + (lcg(&mut st) % n as u64) as i32;
+                        if lcg(&mut st) & 1 == 1 { v } else { -v }
+                    })
+                    .collect();
+                let expect = brute_sat_with(n, &cls, &assume);
+                assert_eq!(
+                    s.solve_with_assumptions(&assume),
+                    Some(expect),
+                    "round {round}: {cls:?} assume {assume:?}"
+                );
+            }
+        }
+    }
+
+    // Round 2, finding 2: restore_checkpoint removes level-0 facts that
+    // came from constraints added after the checkpoint.
+
+    #[test]
+    fn restore_checkpoint_removes_later_level0_units() {
+        let mut s = Solver::new();
+        s.add_clause([1, 2]);
+        let cp = s.save_checkpoint();
+        s.add_clause([-1]);
+        s.restore_checkpoint(cp);
+        assert_eq!(s.solve_with_assumptions(&[1]), Some(true));
+    }
+
+    #[test]
+    fn restore_checkpoint_removes_later_propagated_facts() {
+        let mut s = Solver::new();
+        s.add_clause([-1, 3]);
+        s.add_clause([2, 3]);
+        let cp = s.save_checkpoint();
+        s.add_clause([1]);
+        assert_eq!(s.solve(), Some(true)); // propagates 3 at level 0
+        s.restore_checkpoint(cp);
+        assert_eq!(s.solve_with_assumptions(&[-1, -3]), Some(true));
+        assert_eq!(s.solve_with_assumptions(&[-3]), Some(true));
+    }
+
+    #[test]
+    fn restore_checkpoint_keeps_earlier_level0_facts() {
+        let mut s = Solver::new();
+        s.add_clause([1]);
+        s.add_clause([-1, 2]);
+        assert_eq!(s.solve(), Some(true)); // model kept above level 0
+        let cp = s.save_checkpoint();
+        s.add_clause([3]);
+        s.restore_checkpoint(cp);
+        assert_eq!(s.solve_with_assumptions(&[-1]), Some(false));
+        assert_eq!(s.solve_with_assumptions(&[-2]), Some(false));
+        assert_eq!(s.solve_with_assumptions(&[-3]), Some(true));
+    }
+
+    #[test]
+    fn restore_checkpoint_keeps_unsat_from_before() {
+        let mut s = Solver::new();
+        s.add_clause([1]);
+        s.add_clause([-1]);
+        let cp = s.save_checkpoint();
+        s.add_clause([2]);
+        s.restore_checkpoint(cp);
+        assert_eq!(s.solve(), Some(false));
+    }
+
+    #[test]
+    fn restore_checkpoint_undoes_unsat_from_after() {
+        let mut s = Solver::new();
+        s.add_clause([1, 2]);
+        let cp = s.save_checkpoint();
+        s.add_clause([-1]);
+        s.add_clause([-2]);
+        assert_eq!(s.solve(), Some(false));
+        s.restore_checkpoint(cp);
+        assert_eq!(s.solve(), Some(true));
+    }
+
+    #[test]
+    #[should_panic(expected = "restore_checkpoint")]
+    fn restore_checkpoint_refuses_after_simplify() {
+        let mut s = Solver::new();
+        s.add_clause([1, 2]);
+        let cp = s.save_checkpoint();
+        s.add_clause([1]);
+        s.simplify(); // deletes [1, 2], satisfied by the later unit
+        s.restore_checkpoint(cp);
+    }
+
+    // Round 2, finding 3: clear_learnt_clauses keeps a permanent UNSAT.
+
+    #[test]
+    fn clear_learnt_clauses_keeps_unsat_from_units() {
+        let mut s = Solver::new();
+        s.add_clause([1]);
+        s.add_clause([-1]);
+        assert_eq!(s.solve(), Some(false));
+        s.clear_learnt_clauses();
+        assert_eq!(s.solve(), Some(false));
+    }
+
+    #[test]
+    fn level0_conflict_in_search_is_kept() {
+        // Found by `random_assume_frames_learn_only_valid_clauses`: a
+        // level-0 conflict in search returned UNSAT without `ok = false`,
+        // and a later solve with other phases returned SAT.
+        let cls: Vec<Vec<i32>> = vec![
+            vec![6, -1], vec![4, 3], vec![-1, -3, -6], vec![-6, -2], vec![-4, 3],
+            vec![2, -3], vec![2, 1, -4], vec![3, -4], vec![6, -3], vec![3, 2, 6], vec![4, 1],
+        ];
+        assert!(!brute_sat(6, &cls));
+        let mut s = Solver::new();
+        for c in &cls {
+            s.add_clause(c.iter().copied());
+        }
+        assert_eq!(s.push_assume_frame(&[5, -6]), Some(false));
+        assert_eq!(s.solve_with_assumptions(&[]), Some(false));
+        assert!(!s.ok);
+        assert_eq!(s.solve_with_assumptions(&[]), Some(false));
+        assert_eq!(s.solve_with_assumptions(&[1, -2]), Some(false));
+    }
+
+    #[test]
+    fn clear_learnt_clauses_keeps_unsat_from_search() {
+        let mut s = Solver::new();
+        s.add_clause([1, 2]);
+        s.add_clause([1, -2]);
+        s.add_clause([-1, 2]);
+        s.add_clause([-1, -2]);
+        assert_eq!(s.solve(), Some(false));
+        assert!(!s.ok);
+        s.clear_learnt_clauses();
+        assert_eq!(s.solve(), Some(false));
+    }
+
+    // Round 2, finding 4: all frame variables exist before a conflict.
+
+    #[test]
+    fn push_frame_with_new_var_after_conflict_does_not_panic() {
+        let mut s = Solver::new();
+        s.add_clause([1]);
+        assert_eq!(s.push_assume_frame(&[-1, 2]), Some(false));
+        assert_eq!(s.current_decision_level(), 0);
+        assert_eq!(s.solve_with_assumptions(&[2]), Some(true));
+    }
+
+    #[test]
+    fn assumptions_with_new_var_after_conflict_do_not_panic() {
+        let mut s = Solver::new();
+        s.add_clause([1]);
+        assert_eq!(s.solve_with_assumptions(&[-1, 5]), Some(false));
+        assert_eq!(s.propagate_only(&[-1, 6]), Some(false));
+        assert_eq!(s.solve_with_assumptions(&[5, 6]), Some(true));
     }
 }
