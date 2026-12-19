@@ -4,6 +4,14 @@ Bex is a rust crate for working with binary expressions.
 
 ## 0.4.0 (upcoming)
 
+- **radical SAT solver joins the workspace.** The `radical/` crate (a pure-Rust
+  CDCL SAT solver with PB, quadratic PB, XOR, MDD and spectral propagators,
+  plus a DIMACS CLI) moves in from tangentproofs/turyn (bex#39). It is a
+  separate workspace member: `bex` does not depend on it. New
+  `radical::try_parse_dimacs` returns an error for a bad literal, and the CLI
+  uses it, so a malformed file gives exit code 1 instead of a panic.
+  Run `cargo test -p radical`; add `--features slowtests` for the slow sweep.
+
 - **ZDD (Zero-suppressed Decision Diagram) module.** New `src/zdd.rs` adds
   `ZddBase`, implementing both a family-of-sets API and the `Base` trait
   for Boolean-function compatibility with the swap solver and other tooling.

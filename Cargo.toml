@@ -65,7 +65,7 @@ slowtests = []
 coz = ["dep:coz"]
 
 [workspace]
-members = ["py", "api", "ffi"]
+members = ["py", "api", "ffi", "radical"]
 
 [profile.release]
 opt-level = 3
