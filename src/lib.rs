@@ -40,3 +40,4 @@ pub mod vhl_swarm;
 pub mod naf;
 pub mod zdd;    pub use crate::zdd::ZddBase;
 pub mod coz_profile;
+pub mod sat;    pub use radical;

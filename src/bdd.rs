@@ -138,6 +138,15 @@ impl BddBase {
   pub fn get_vhl(&self, n:NID)->(VID,NID,NID) {
     let (hi, lo) = self.tup(n); (n.vid(), hi, lo) }
 
+  /// Like `get_vhl`, but for a stored node only: returns `None` when `n`
+  /// is not a stored node of this base (a constant, a variable, a
+  /// function, an IXN node, or an index past the end of the node table).
+  pub fn try_get_vhl(&self, n:NID)->Option<(VID,NID,NID)> {
+    if n.is_const() || n.is_vid() || n.is_fun() || n.is_ixn() { return None }
+    if !n.vid().is_var() && !n.vid().is_vir() { return None }
+    if n.idx() >= self.len() { return None }
+    Some(self.get_vhl(n)) }
+
   // clear all data from the cache (mostly for benchmarks)
   pub fn reset(&mut self) { self.swarm.reset(); self.ite_cache = fxhash::FxHashMap::default(); }
 
